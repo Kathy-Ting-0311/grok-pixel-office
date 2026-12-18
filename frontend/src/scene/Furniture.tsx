@@ -1,3 +1,4 @@
+import { useEmployeeDirectory } from '../systems/employeeProfiles';
 import { memo, useMemo, useRef } from 'react';
 import { useFrame, type ThreeEvent } from '@react-three/fiber';
 import * as THREE from 'three';
@@ -47,6 +48,7 @@ function OverlayMesh({ ov, uid }: { ov: Overlay; uid: string }) {
   const deskOwner = useStore(
     (s) => Object.entries(s.layout.deskAssignments).find(([, u]) => u === uid)?.[0],
   );
+  const officeName = useEmployeeDirectory(s => deskOwner && s.entries[deskOwner]?.name);
   useFrame((state) => {
     const g = ref.current;
     if (!g) return;
@@ -134,7 +136,7 @@ function OverlayMesh({ ov, uid }: { ov: Overlay; uid: string }) {
       if (!deskOwner) return null;
       const bot = botById(deskOwner);
       if (!bot) return null;
-      const initials = bot.name
+      const initials = (officeName || bot.name)
         .split(' ')
         .map((w) => w[0])
         .join('')

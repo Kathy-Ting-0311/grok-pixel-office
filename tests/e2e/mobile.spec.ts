@@ -1,4 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
+import { stateWith } from '../fixtures/mausbot/fixtures';
+import { MAUSBOT_BASE, startMausbotServer } from './mausbot-server';
 
 // Phone-sized viewport with touch input (iPhone 13 metrics, run in Chromium).
 test.use({
@@ -8,17 +10,28 @@ test.use({
   hasTouch: true,
 });
 
+const BOTS = [{ id: 'bot-a', name: 'Bot A' }];
+
 const shots = process.env.SHOT_DIR;
 const shot = async (page: Page, name: string) =>
   shots && page.screenshot({ path: `${shots}/${name}.png` });
 
+let server: Awaited<ReturnType<typeof startMausbotServer>>;
+test.beforeAll(async () => {
+  server = await startMausbotServer(stateWith(BOTS));
+  await server.resume();
+});
+test.afterAll(async () => {
+  await server.stop();
+});
+
 async function boot(page: Page) {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  await page.goto('/');
+  await page.goto(MAUSBOT_BASE);
   await expect(page.getByTestId('topbar')).toBeVisible();
   await page.waitForFunction(() => (window as any).__office?.camera?.project);
-  await expect(page.getByTestId('feed-label')).toHaveText('SIMULATED');
+  await expect(page.getByTestId('feed-label')).toHaveText(/^LIVE/);
   return errors;
 }
 
@@ -56,20 +69,12 @@ test('phone: office fits, panels start closed, controls stay on screen', async (
 test('phone: one side panel at a time, modals fit the screen', async ({ page }) => {
   await boot(page);
   await page.getByRole('button', { name: 'Open sidebar' }).tap();
-  await page.getByTestId('roster-mock-review-06').tap();
+  await expect(page.getByTestId('roster-bot-a')).toBeVisible({ timeout: 20000 });
+  await page.getByTestId('roster-bot-a').tap();
   await expect(page.getByTestId('right-panel')).toBeVisible();
   await expect(page.getByTestId('left-sidebar')).toHaveCount(0);
   expect(await inViewport(page, 'right-panel')).toBe(true);
-  for (const m of [
-    'settings',
-    'tasks',
-    'meeting',
-    'replay',
-    'achievements',
-    'customize',
-    'help',
-    'results',
-  ]) {
+  for (const m of ['settings', 'achievements', 'customize', 'help', 'results']) {
     await page.evaluate((m) => (window as any).__office.store.getState().openModal(m), m);
     const [sw, cw] = await page
       .locator('[role=dialog] .overflow-auto, [role=dialog] .overflow-y-auto')

@@ -33,7 +33,7 @@ type Goal = {
   facing?: number;
   pose: 'sit' | 'stand';
   pointId?: string;
-  purpose: 'desk' | 'meeting' | 'break' | 'look' | 'wander' | 'chat' | 'guest' | 'deskIdle';
+  purpose: 'desk' | 'meeting' | 'break' | 'look' | 'wander' | 'chat' | 'guest' | 'deskIdle' | 'exit';
 };
 
 export const traitParams: Record<Trait, { speed: number; wait: [number, number]; social: number; wander: number; brk: number }> = {
@@ -91,7 +91,11 @@ export class AgentBrain {
   }
 }
 
-export type SocialEvent = { kind: 'chat'; a: string; b: string } | { kind: 'arrive'; botId: string; purpose: Goal['purpose']; pointId?: string };
+export type SocialEvent =
+  | { kind: 'chat'; a: string; b: string }
+  | { kind: 'arrive'; botId: string; purpose: Goal['purpose']; pointId?: string }
+  /** A leaving Bot reached the entrance (or could not route there). The caller removes it. */
+  | { kind: 'departed'; botId: string };
 
 /** Owns navigation data, reservations and all brains; advanced once per frame. */
 export class OfficeWorld {
@@ -104,6 +108,8 @@ export class OfficeWorld {
   brains = new Map<string, AgentBrain>();
   reservations = new Map<string, string>();
   directives = new Map<string, Directive>();
+  /** Bots walking out of the office; they ignore directives until they depart. */
+  leaving = new Set<string>();
   paused = false;
   rng: Rng;
   listeners: ((e: SocialEvent) => void)[] = [];
@@ -131,11 +137,21 @@ export class OfficeWorld {
     for (const [pid] of this.reservations) if (!this.pointById.has(pid)) this.reservations.delete(pid);
   }
 
-  addBot(id: string, trait: Trait, isChief = false) {
+  /** `atEntrance`: a new hire appears at the entrance and walks to its desk instead of starting seated. */
+  addBot(id: string, trait: Trait, isChief = false, opts: { atEntrance?: boolean } = {}) {
+    const existing = this.brains.get(id);
+    if (existing) return existing;
     const desk = this.deskOf(id);
-    const start = desk ? { x: desk.tx, z: desk.tz } : nearestFree(this.grid, this.layout.entrance.x, this.layout.entrance.z) ?? this.layout.entrance;
+    const door = nearestFree(this.grid, this.layout.entrance.x, this.layout.entrance.z) ?? this.layout.entrance;
+    const start = desk && !opts.atEntrance ? { x: desk.tx, z: desk.tz } : door;
     const b = new AgentBrain(id, trait, start, isChief);
     b.timer = this.rng.range(0.5, 3);
+    if (desk && opts.atEntrance) {
+      this.brains.set(id, b);
+      this.goTo(b, this.pointGoal(desk, 'deskIdle'));
+      b.timer = 6;
+      return b;
+    }
     if (desk) {
       b.pose = 'sit';
       b.facing = desk.worldFacing;
@@ -144,6 +160,27 @@ export class OfficeWorld {
     }
     this.brains.set(id, b);
     return b;
+  }
+
+  /** Walk a Bot out through the entrance; `departed` fires when it gets there. */
+  leave(botId: string) {
+    const b = this.brains.get(botId);
+    if (!b) return false;
+    this.leaving.add(botId);
+    this.endChat(b);
+    b.flash = undefined;
+    b.goal = undefined;
+    b.path = [];
+    return true;
+  }
+
+  removeBot(botId: string) {
+    const b = this.brains.get(botId);
+    if (b) this.endChat(b);
+    for (const [pid, owner] of this.reservations) if (owner === botId) this.reservations.delete(pid);
+    this.brains.delete(botId);
+    this.directives.delete(botId);
+    this.leaving.delete(botId);
   }
 
   deskOf(botId: string) {
@@ -223,6 +260,15 @@ export class OfficeWorld {
     }
     if (this.repathNeeded(b)) this.repath(b);
 
+    if (this.leaving.has(b.id)) {
+      b.state = 'WANDERING';
+      if (b.goal?.purpose !== 'exit') {
+        const door = nearestFree(this.grid, this.layout.entrance.x, this.layout.entrance.z) ?? this.layout.entrance;
+        if (!this.goTo(b, { tile: door, pose: 'stand', purpose: 'exit' })) this.emit({ kind: 'departed', botId: b.id });
+        else if (!b.path.length) this.emit({ kind: 'departed', botId: b.id });
+      }
+      return;
+    }
     if (d.mode === 'offline') {
       b.state = 'OFFLINE';
       return;
@@ -459,6 +505,7 @@ export class OfficeWorld {
         b.pose = b.goal.pose;
         if (b.goal.facing !== undefined) b.facing = b.goal.facing;
         this.emit({ kind: 'arrive', botId: b.id, purpose: b.goal.purpose, pointId: b.goal.pointId });
+        if (b.goal.purpose === 'exit') this.emit({ kind: 'departed', botId: b.id });
       }
       return;
     }

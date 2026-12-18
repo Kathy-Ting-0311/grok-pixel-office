@@ -6,6 +6,7 @@ export default tseslint.config(
   {
     ignores: [
       'dist/**',
+      'dist-demo/**',
       '.vite-cache/**',
       'data/**',
       'node_modules/**',

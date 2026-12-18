@@ -87,9 +87,9 @@ export function Environment() {
   const hemi = useRef<THREE.HemisphereLight>(null);
   const ambient = useRef<THREE.AmbientLight>(null);
   // Created once; the season colour is updated in place below.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   const groundMat = useMemo(
     () => new THREE.MeshLambertMaterial({ color: palettes[season].grass }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
   const sky = useMemo(() => new THREE.Color(palettes[season].sky), []); // eslint-disable-line react-hooks/exhaustive-deps

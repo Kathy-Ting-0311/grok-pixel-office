@@ -5,7 +5,6 @@ import {
   ChevronRight,
   Coffee,
   Crosshair,
-  Eraser,
   MoreHorizontal,
   Move,
   RotateCw,
@@ -21,17 +20,15 @@ import {
   validatePlacement,
   checkEssentialRoutes,
 } from '../../../shared/layout';
-import { levelFor } from '../../../shared/progression';
+import { EmployeeProfile } from './EmployeeProfile';
+import { useEmployeeDirectory } from '../systems/employeeProfiles';
 import { botById, roster } from '../../../shared/roster';
 import type { Rotation, RoomType } from '../../../shared/types';
-import { displayState, useStore } from '../store';
+import { useStore } from '../store';
 import { world } from '../systems/world';
-import { stateIcon, stateLabel } from '../scene/Overlay';
 import { floorLabel, floorTypes } from '../scene/textures';
-import { fmtDuration, fmtTime, Progress, Section, SourceBadge, StatusChip } from './common';
-import { TaskForm, TaskThreads } from './TaskComposer';
-import { BotChat } from './BotChat';
-import { LiveGrokBotTab } from '../live/LiveGrokBotTab';
+import { fmtDuration, fmtTime, Section, SourceBadge, StatusChip } from './common';
+import { LiveMausBotTab } from '../live/LiveMausBotTab';
 import { useLiveFlag } from '../live/liveFlag';
 
 export const roomTypes: RoomType[] = [
@@ -57,21 +54,17 @@ function useTick(ms = 400) {
 
 function BotPanel({ id }: { id: string }) {
   useTick();
-  const bot = botById(id)!;
-  const state = useStore(displayState);
+  const details = useEmployeeDirectory(s => s.entries[id]);
+  const bot = { ...botById(id)!, ...details };
+  const state = useStore((s) => s.live);
   const layout = useStore((s) => s.layout);
   const conversations = useStore((s) => s.conversations);
-  const progression = useStore((s) => s.progression);
   const follow = useStore((s) => s.follow);
   const mode = useStore((s) => s.mode);
-  // Chat is the default view; Profile / Tasks / Activity live in the "..." menu.
-  const [tab, setTab] = useState<'profile' | 'talk' | 'live' | 'tasks' | 'chat'>('talk');
-  const liveOn = useLiveFlag((s) => s.enabled);
-  // Chat source: the existing xAI chat, or the real Grok Bot conversation (only while Live Control is on).
-  const [chatSource, setChatSource] = useState<'xai' | 'live'>('xai');
+  const liveOn = useLiveFlag((s) => s.enabled) && mode === 'live';
+  const [chosenTab, setTab] = useState<'profile' | 'live' | 'tasks' | 'chat'>();
+  const tab = chosenTab === 'live' && !liveOn ? 'profile' : chosenTab ?? (liveOn ? 'live' : 'profile');
   const [menu, setMenu] = useState(false);
-  const [clearAsk, setClearAsk] = useState(false);
-  const [chatCount, setChatCount] = useState(0);
   const menuRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!menu) return;
@@ -86,16 +79,21 @@ function BotPanel({ id }: { id: string }) {
     };
   }, [menu]);
   useEffect(() => {
-    const open = (e: Event) => (e as CustomEvent).detail === id && setTab('chat');
+    const open = (e: Event) => (e as CustomEvent).detail === id && setTab(liveOn ? 'live' : 'chat');
+    const profile = (e: Event) => (e as CustomEvent).detail === id && setTab('profile');
     window.addEventListener('open-conversation', open);
-    return () => window.removeEventListener('open-conversation', open);
-  }, [id]);
+    window.addEventListener('open-profile', profile);
+    return () => {
+      window.removeEventListener('open-conversation', open);
+      window.removeEventListener('open-profile', profile);
+    };
+  }, [id, liveOn]);
   const brain = world.brains.get(id);
   const task = activeTaskFor(state, id);
   const tasks = Object.values(state.tasks)
     .filter((t) => t.botId === id)
     .sort((a, b) => b.lastUpdated.localeCompare(a.lastUpdated));
-  const lines = (mode === 'replay' ? [] : conversations)
+  const lines = conversations
     // Placed-task messages are shown inside their task thread below.
     .filter((c) => c.botId === id && !c.taskId?.startsWith('placed-'))
     .slice(-60)
@@ -144,22 +142,21 @@ function BotPanel({ id }: { id: string }) {
 
   const iconBtn = 'rounded p-1 text-ink hover:bg-paper disabled:opacity-40';
   const views = [
-    ['talk', 'Chat'],
-    // Grok Bot Live Control: listed only while the server-side flag is on.
-    ...(liveOn ? ([['live', 'Live Grok Bot']] as const) : []),
+    // OpenMausBot Live Control: listed only while the server-side flag is on.
+    ...(liveOn ? ([['live', 'Live MausBot']] as const) : []),
     ['profile', 'Profile'],
     ['tasks', 'Tasks'],
     ['chat', 'Activity'],
   ] as const;
-  const viewName = views.find(([v]) => v === tab)?.[1] ?? 'Chat';
+  const viewName = views.find(([v]) => v === tab)?.[1] ?? 'Profile';
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="bot-panel">
       <div className="flex h-9 shrink-0 items-center gap-1.5 pl-3 pr-1.5">
-        {tab !== 'talk' && (
+        {tab !== 'profile' && (
           <button
             className={iconBtn}
-            onClick={() => setTab('talk')}
-            aria-label="Back to chat"
+            onClick={() => setTab('profile')}
+            aria-label="Back to profile"
             data-testid="back-to-chat"
           >
             <ArrowLeft size={14} />
@@ -172,7 +169,7 @@ function BotPanel({ id }: { id: string }) {
         <div className="min-w-0 flex-1 leading-none">
           <div className="truncate text-xs font-extrabold">
             {bot.name}
-            {tab !== 'talk' && (
+            {tab !== 'profile' && (
               <span className="ml-1 font-normal text-stone-500">· {viewName}</span>
             )}
           </div>
@@ -194,19 +191,6 @@ function BotPanel({ id }: { id: string }) {
           aria-pressed={follow === id}
         >
           <Video size={14} />
-        </button>
-        <button
-          className={iconBtn}
-          onClick={() => {
-            setTab('talk');
-            setClearAsk(true);
-          }}
-          disabled={!chatCount || mode === 'replay'}
-          title="Clear chat"
-          aria-label="Clear chat"
-          data-testid="chat-clear"
-        >
-          <Eraser size={14} />
         </button>
         <div className="relative" ref={menuRef}>
           <button
@@ -269,86 +253,17 @@ function BotPanel({ id }: { id: string }) {
           <ChevronRight size={14} />
         </button>
       </div>
-      {tab === 'talk' && liveOn && (
-        <div className="flex gap-1 px-3 pb-1" role="tablist" aria-label="Conversation source" data-testid="chat-source">
-          {(
-            [
-              ['xai', 'xAI Chat'],
-              ['live', 'Grok Bot Live'],
-            ] as const
-          ).map(([v, label]) => (
-            <button
-              key={v}
-              role="tab"
-              aria-selected={chatSource === v}
-              className={`chip ${chatSource === v ? 'bg-ink text-cream' : 'bg-stone-200 text-stone-700'}`}
-              onClick={() => setChatSource(v)}
-              data-testid={`chat-source-${v}`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      )}
-      {tab === 'talk' && (!liveOn || chatSource === 'xai') && (
-        <BotChat bot={bot} clearAsk={clearAsk} setClearAsk={setClearAsk} onCount={setChatCount} />
-      )}
-      {tab === 'talk' && liveOn && chatSource === 'live' && <LiveGrokBotTab bot={bot} />}
-      {tab === 'live' && liveOn && <LiveGrokBotTab bot={bot} />}
-      {tab !== 'talk' && tab !== 'live' && (
+      {tab === 'live' && liveOn && <LiveMausBotTab bot={bot} />}
+      {tab !== 'live' && (
         <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-3 pb-3 pt-1">
           {tab === 'profile' && (
             <>
-              <Section title="Now">
-                <div className="rounded border border-ink/20 bg-white p-2 text-xs">
-                  <div className="mb-1">
-                    Visual: {stateIcon[brain?.state ?? 'IDLE']}{' '}
-                    <b>{stateLabel[brain?.state ?? 'IDLE']}</b>
-                    <span className="ml-1 text-[10px] text-stone-500">
-                      (animation — not task status)
-                    </span>
-                  </div>
-                  {task ? (
-                    <>
-                      <div className="mb-1 flex items-center gap-1">
-                        <StatusChip status={task.status} /> <SourceBadge source={task.source} />
-                      </div>
-                      <div className="font-bold">{task.title}</div>
-                      <div className="my-1">
-                        <Progress value={task.progress} />
-                      </div>
-                      <div className="text-[10px] text-stone-500">
-                        Started {fmtTime(task.startedAt)} · {fmtDuration(durationMs(task))} ·
-                        updated {fmtTime(task.lastUpdated)}
-                      </div>
-                    </>
-                  ) : (
-                    <div className="text-stone-500">No active task.</div>
-                  )}
-                </div>
-              </Section>
-              <Section title="Profile">
-                <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
-                  <dt className="text-stone-500">ID</dt>
-                  <dd className="truncate font-pixel text-[10px]">{bot.id}</dd>
-                  <dt className="text-stone-500">Team</dt>
-                  <dd>{bot.team}</dd>
-                  <dt className="text-stone-500">Specialty</dt>
-                  <dd>{bot.specialty}</dd>
-                  <dt className="text-stone-500">About</dt>
-                  <dd>{bot.personalityText}</dd>
-                  <dt className="text-stone-500">Vibe</dt>
-                  <dd>
-                    {bot.trait}{' '}
-                    <span className="text-[10px] text-stone-500">(cosmetic idle style)</span>
-                  </dd>
-                  <dt className="text-stone-500">Office XP</dt>
-                  <dd>
-                    {progression.botXp[id] ?? 0} · Lv {levelFor(progression.botXp[id] ?? 0)}{' '}
-                    <span className="text-[10px] text-stone-500">(cosmetic)</span>
-                  </dd>
-                </dl>
-              </Section>
+              {liveOn && mode === 'live' && (
+                <button className="btn w-full justify-center" onClick={() => setTab('live')}>
+                  Live chat
+                </button>
+              )}
+              <EmployeeProfile bot={bot} live={liveOn} visual={brain?.state} />
               <Section title="Workstation">
                 <select
                   className="field w-full"
@@ -396,14 +311,8 @@ function BotPanel({ id }: { id: string }) {
           )}
           {tab === 'chat' && (
             <>
-              {mode !== 'replay' && <TaskThreads />}
               <ul className="space-y-1" data-testid="conversation">
-                {mode === 'replay' && (
-                  <li className="text-xs text-stone-500">
-                    Replay messages appear as bubbles in the office and in the replay event list.
-                  </li>
-                )}
-                {lines.length === 0 && mode !== 'replay' && (
+                {lines.length === 0 && (
                   <li className="text-xs text-stone-500">No conversation lines yet.</li>
                 )}
                 {lines.map((l) => (
@@ -421,7 +330,6 @@ function BotPanel({ id }: { id: string }) {
               </ul>
             </>
           )}
-          {tab === 'chat' && mode !== 'replay' && <TaskForm />}
         </div>
       )}
     </div>

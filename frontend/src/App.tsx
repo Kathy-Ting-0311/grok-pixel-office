@@ -1,25 +1,21 @@
 import { useEffect, useState } from 'react';
+import { useActivitySync } from './live/liveFlag';
 import { useStore } from './store';
 import { audio } from './systems/audio';
 import { Scene, perf } from './scene/Scene';
 import { BottomToolbar, LeftSidebar, TopBar } from './ui/Bars';
 import { RightPanel } from './ui/RightPanel';
 import { ResultsBoard } from './ui/ResultsBoard';
-import { CompletionPopup } from './ui/CompletionPopup';
 import { useResultsSync } from './ui/results';
-import { useBoardSync } from './ui/TaskComposer';
 import { BuildPanel } from './ui/BuildPanel';
-import { Dashboard } from './ui/Dashboard';
-import { TokenNeeded } from './ui/TokenNeeded';
-import {
-  AchievementsModal,
-  Customizer,
-  HelpModal,
-  MeetingPanel,
-  ReplayBar,
-  ReplayPicker,
-  SettingsModal,
-} from './ui/Modals';
+import { StaffNotices } from './ui/StaffNotices';
+import { NewBotModal } from './ui/NewBotModal';
+import { AchievementsModal, Customizer, HelpModal, SettingsModal } from './ui/Modals';
+import { ArtifactViewer } from './ui/Artifacts';
+import { DepartmentsModal, GroupChatModal, ImportModal, NewChatModal, NewGroupModal, TemplatesModal } from './ui/QuickCreateModals';
+import { DepartmentSettingsModal, GroupSettingsModal } from './ui/WorkspaceSettings';
+import { useQuickCreateShortcut } from './ui/QuickCreate';
+import { useWorkspaceSync } from './live/workspace';
 
 function StatsOverlay() {
   const [, tick] = useState(0);
@@ -82,8 +78,9 @@ export function App() {
   const showStats = useStore((s) => s.settings.showStats);
   const audioSettings = useStore((s) => s.settings.audio);
   useResultsSync();
-  // Task cards in chats stay live even when no task form is open.
-  useBoardSync();
+  useWorkspaceSync();
+  useQuickCreateShortcut();
+  useActivitySync();
   useEffect(() => audio.apply(audioSettings), [audioSettings]);
   // Notification sounds for fresh live events.
   useEffect(
@@ -105,19 +102,24 @@ export function App() {
       {mode === 'build' ? <BuildPanel /> : <LeftSidebar />}
       <RightPanel />
       <BottomToolbar />
-      {mode === 'replay' && <ReplayBar />}
       {showStats && <StatsOverlay />}
       <Toasts />
-      <TokenNeeded />
-      {modal === 'tasks' && <Dashboard />}
-      {modal === 'meeting' && <MeetingPanel />}
-      {modal === 'replay' && <ReplayPicker />}
+      <StaffNotices />
       {modal === 'settings' && <SettingsModal />}
       {modal === 'achievements' && <AchievementsModal />}
       {modal === 'customize' && <Customizer />}
       {modal === 'help' && <HelpModal />}
       {modal === 'results' && <ResultsBoard />}
-      <CompletionPopup />
+      {modal === 'new-bot' && <NewBotModal />}
+      {modal === 'new-chat' && <NewChatModal />}
+      {modal === 'new-group' && <NewGroupModal />}
+      {modal === 'group-chat' && <GroupChatModal />}
+      {modal === 'departments' && <DepartmentsModal />}
+      {modal === 'templates' && <TemplatesModal />}
+      {modal === 'import' && <ImportModal />}
+      {modal === 'group-settings' && <GroupSettingsModal />}
+      {modal === 'department-settings' && <DepartmentSettingsModal />}
+      <ArtifactViewer />
     </main>
   );
 }

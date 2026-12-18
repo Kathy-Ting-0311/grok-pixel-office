@@ -1,6 +1,6 @@
 // Core data model shared by backend, frontend and tests.
 
-export type EventSource = 'real' | 'simulated' | 'replayed' | 'unknown';
+export type EventSource = 'real' | 'simulated' | 'unknown';
 
 export const botEventTypes = [
   'task_created',

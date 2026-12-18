@@ -7,16 +7,19 @@
     "node": ">=24"
   },
   "scripts": {
+    "predev": "node scripts/free-port.mjs --web",
     "dev": "concurrently -k -n api,web -c cyan,magenta \"tsx watch backend/src/index.ts\" \"vite --host 127.0.0.1\"",
     "dev:web": "vite --host 127.0.0.1",
+    "prestart": "node scripts/free-port.mjs",
     "start": "npm run build && NODE_ENV=production tsx backend/src/index.ts",
     "build": "tsc --noEmit && vite build",
+    "build:demo": "tsc --noEmit && vite build --mode demo",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
     "test:e2e": "playwright test",
     "check": "npm run typecheck && npm run lint && npm test && npm run build",
-    "tasks:demo": "tsx scripts/tasks-demo.ts"
+    "cleanup:legacy": "tsx scripts/cleanup-legacy.ts"
   },
   "dependencies": {
     "@fastify/static": "^10.1.11",
@@ -24,8 +27,8 @@
     "@react-three/fiber": "^9.8.2",
     "@tailwindcss/vite": "^4.3.5",
     "fastify": "^5.12.8",
+    "katex": "^0.16.47",
     "lucide-react": "^1.74.0",
-    "motion": "^14.14.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "tailwindcss": "^4.3.5",

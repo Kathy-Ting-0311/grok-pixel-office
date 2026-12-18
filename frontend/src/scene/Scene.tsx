@@ -3,7 +3,7 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { roster } from '../../../shared/roster';
 import { useStore } from '../store';
-import { stepReplay, world } from '../systems/world';
+import { world } from '../systems/world';
 import { audio } from '../systems/audio';
 import { CameraRig, cameraApi } from './CameraRig';
 import { Character } from './Character';
@@ -25,11 +25,9 @@ export const perf = {
   programs: 0,
 };
 
-function Simulation() {
-  useFrame((_, dt) => {
-    world.update(dt);
-    stepReplay(dt * 1000);
-  });
+/** Advances the office's character behaviour (walking, seating) every frame. */
+function WorldTicker() {
+  useFrame((_, dt) => world.update(dt));
   return null;
 }
 
@@ -102,6 +100,7 @@ function AudioDirector() {
 
 function Characters() {
   const appearances = useStore((s) => s.appearances);
+  useStore((s) => s.rosterVersion);
   return (
     <group>
       {roster.map((b) => (
@@ -119,13 +118,14 @@ const dprFor = (q: string, pixel: boolean) => {
   return window.innerWidth < 640 ? Math.min(native, base * 1.7) : base;
 };
 
-export function Scene() {
+export function Scene({ readOnly = false }: { readOnly?: boolean }) {
   const quality = useStore((s) => s.settings.quality);
   const pixel = useStore((s) => s.settings.pixelArt);
   const wrap = useRef<HTMLDivElement>(null);
 
   // Native HTML drag-and-drop from the furniture catalog onto the floor.
   useEffect(() => {
+    if (readOnly) return;
     const el = wrap.current;
     if (!el) return;
     const over = (e: DragEvent) => {
@@ -146,7 +146,7 @@ export function Scene() {
       el.removeEventListener('dragover', over);
       el.removeEventListener('drop', drop);
     };
-  }, []);
+  }, [readOnly]);
 
   return (
     <div ref={wrap} className="absolute inset-0" data-testid="office-canvas">
@@ -165,14 +165,14 @@ export function Scene() {
           if (s.mode !== 'build') s.select(null);
         }}
       >
-        <CameraRig />
+        <CameraRig readOnly={readOnly} />
         <Environment />
         <Floor />
         <Walls />
         <FurnitureLayer />
         <Characters />
-        <BuildLayer />
-        <Simulation />
+        {!readOnly && <BuildLayer />}
+        <WorldTicker />
         <OverlaySync />
         <AudioDirector />
         <PerfProbe />

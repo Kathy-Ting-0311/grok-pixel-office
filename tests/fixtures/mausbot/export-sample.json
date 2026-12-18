@@ -1,0 +1,128 @@
+{
+ "note": "Captured 2026-12-05 from openmausbot 0.1.195 export --task (isolated harness, Claude engine). Paths replaced.",
+ "threadId": "49b273d1-1ba2-4b9d-b36f-9881a55af55c",
+ "transcript": {
+  "name": "Read the attached brief, then create a Word document summary.docx (use python-do",
+  "threadId": "49b273d1-1ba2-4b9d-b36f-9881a55af55c",
+  "label": "conversation",
+  "messages": [
+   {
+    "id": "44c24173-d53f-40af-ba5e-7e7c8ef725e3",
+    "at": 1796477314566,
+    "parentId": null,
+    "role": "user",
+    "kind": "text",
+    "text": "Read the attached brief, then create a Word document summary.docx (use python-docx if available, otherwise a minimal valid docx) with a heading \"Summary\" and one line containing the codename. Attach the document in your reply. Reply in one short sentence.\n\n<attached-file path=\"/OFFICE/uploads/brief.txt\" name=\"brief.txt\" />",
+    "requestPending": false
+   },
+   {
+    "id": "37be0624-de86-43ab-af62-fc8973b37df6",
+    "at": 1796477317601,
+    "parentId": "44c24173-d53f-40af-ba5e-7e7c8ef725e3",
+    "role": "bot",
+    "kind": "activity",
+    "tool": {
+     "name": "Read",
+     "spoken": "reading a file"
+    },
+    "turnId": "3efedfbb-edc7-43e4-93e8-f2acd107f36f",
+    "requestMessageId": "44c24173-d53f-40af-ba5e-7e7c8ef725e3"
+   },
+   {
+    "id": "75ff252e-7e18-494a-8790-133b16adb522",
+    "at": 1796477317716,
+    "parentId": "37be0624-de86-43ab-af62-fc8973b37df6",
+    "role": "bot",
+    "kind": "activity",
+    "tool": {
+     "name": "ToolSearch",
+     "spoken": "running ToolSearch"
+    },
+    "turnId": "3efedfbb-edc7-43e4-93e8-f2acd107f36f",
+    "requestMessageId": "44c24173-d53f-40af-ba5e-7e7c8ef725e3"
+   },
+   {
+    "id": "ddbafae8-bf7f-41c7-a770-2ab6ada11c07",
+    "at": 1796477323559,
+    "parentId": "75ff252e-7e18-494a-8790-133b16adb522",
+    "role": "bot",
+    "kind": "activity",
+    "tool": {
+     "name": "Bash",
+     "spoken": "running a command"
+    },
+    "turnId": "3efedfbb-edc7-43e4-93e8-f2acd107f36f",
+    "requestMessageId": "44c24173-d53f-40af-ba5e-7e7c8ef725e3"
+   },
+   {
+    "id": "63625550-d172-4927-b5a0-5c4c9ad7df3e",
+    "at": 1796477325331,
+    "parentId": "ddbafae8-bf7f-41c7-a770-2ab6ada11c07",
+    "role": "bot",
+    "kind": "activity",
+    "tool": {
+     "name": "mcp__agents__attach_file",
+     "spoken": "running attach_file"
+    },
+    "turnId": "3efedfbb-edc7-43e4-93e8-f2acd107f36f",
+    "requestMessageId": "44c24173-d53f-40af-ba5e-7e7c8ef725e3"
+   },
+   {
+    "id": "a73b9482-d4fc-465a-a0e1-7f64db0bcd96",
+    "at": 1796477325365,
+    "parentId": "63625550-d172-4927-b5a0-5c4c9ad7df3e",
+    "role": "bot",
+    "kind": "text",
+    "text": "",
+    "attachments": [
+     {
+      "kind": "file",
+      "path": "/OMB/attachments/a75dd2aa-d796-4860-b48d-dee6572450f5.docx",
+      "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "name": "summary.docx",
+      "source": "/OMB/task-workspaces/34363888-671c-4b69-aa60-29e94a8fb473/49b273d1-1ba2-4b9d-b36f-9881a55af55c/summary.docx"
+     }
+    ],
+    "sentInTurn": "3efedfbb-edc7-43e4-93e8-f2acd107f36f"
+   },
+   {
+    "id": "ed0acb75-9276-43b4-bdaa-51c2d0d56f83",
+    "at": 1796477326291,
+    "parentId": "a73b9482-d4fc-465a-a0e1-7f64db0bcd96",
+    "role": "bot",
+    "kind": "text",
+    "text": "I've attached `summary.docx`, with the heading \"Summary\" and the line \"Project codename: HELIOTROPE-42\".",
+    "turnId": "3efedfbb-edc7-43e4-93e8-f2acd107f36f",
+    "itemId": "text-034fa55d-3e7c-4d12-b65e-f47daaf15708",
+    "requestMessageId": "44c24173-d53f-40af-ba5e-7e7c8ef725e3",
+    "turnTerminal": true,
+    "turnCompletedAt": 1796477326316,
+    "turnSucceeded": true
+   },
+   {
+    "id": "e7ef3d22-644e-4a90-8e63-f924f0e8b373",
+    "at": 1796477326317,
+    "parentId": "ed0acb75-9276-43b4-bdaa-51c2d0d56f83",
+    "role": "bot",
+    "kind": "digest",
+    "text": "[digest] \u00b7 tools: Read \u00d71, ToolSearch \u00d71, Bash \u00d71, mcp__agents__attach_file \u00d71 \u00b7 reply: I've attached `summary.docx`, with the heading \"Summary\" and the line \"Project codename: HELIOTROPE-42\".",
+    "digest": {
+     "turnId": "3efedfbb-edc7-43e4-93e8-f2acd107f36f",
+     "botId": "34363888-671c-4b69-aa60-29e94a8fb473"
+    },
+    "turnId": "3efedfbb-edc7-43e4-93e8-f2acd107f36f",
+    "requestMessageId": "44c24173-d53f-40af-ba5e-7e7c8ef725e3",
+    "turnSucceeded": true
+   }
+  ]
+ },
+ "files": [
+  {
+   "threadId": "49b273d1-1ba2-4b9d-b36f-9881a55af55c",
+   "messageId": "a73b9482-d4fc-465a-a0e1-7f64db0bcd96",
+   "link": "/OMB/attachments/a75dd2aa-d796-4860-b48d-dee6572450f5.docx",
+   "file": "files/conversation-49b273d1/summary.docx",
+   "bytes": 2069
+  }
+ ]
+}

@@ -362,14 +362,7 @@ export function createDefaultLayout(): OfficeLayout {
     rooms: defaultRooms.map((r) => ({ ...r })),
     walls,
     furniture,
-    deskAssignments: {
-      'mock-chief-01': 'chief-desk',
-      'mock-review-06': 'desk-1',
-      'mock-research-02': 'desk-2',
-      'mock-strategy-03': 'desk-3',
-      'mock-execution-04': 'desk-4',
-      'mock-visual-05': 'desk-5',
-    },
+    deskAssignments: {},
     entrance: { x: 7, z: 11 },
   };
 }

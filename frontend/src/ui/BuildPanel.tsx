@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { catalog, furnitureCategories } from '../../../shared/catalog';
 import { createDefaultLayout, resizeLayout, checkEssentialRoutes } from '../../../shared/layout';
+import { expandOffice } from '../../../shared/staffing';
 import { buyItem, canUse, levelFor } from '../../../shared/progression';
 import type { OfficeLayout, RoomType, WallKind } from '../../../shared/types';
 import { isNarrow, loadLocal, saveLocal, useStore, type BuildTool } from '../store';
@@ -98,6 +99,12 @@ export function BuildPanel() {
     const r = resizeLayout(s().layout, side, d);
     if (typeof r === 'string') s().toast(r, 'warn');
     else s().commitLayout(r);
+  };
+  const addWing = () => {
+    const r = expandOffice(s().layout);
+    if (typeof r === 'string') return s().toast(r, 'warn');
+    s().commitLayout(r, 'Added a work wing.');
+    s().focus({ kind: 'reset' });
   };
   const saveSlot = () => {
     const all = loadLocal<Record<string, OfficeLayout>>('layouts') ?? {};
@@ -404,6 +411,9 @@ export function BuildPanel() {
               </div>
             ))}
           </div>
+          <button className="btn mt-1 w-full !py-0.5 text-[11px]" onClick={addWing} data-testid="add-wing">
+            + Work wing (east, 4 tiles)
+          </button>
         </Section>
 
         <Section title="Layouts">

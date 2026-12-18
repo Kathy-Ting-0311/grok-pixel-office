@@ -80,7 +80,7 @@ describe('local cache provider', () => {
 
 describe('API', () => {
   it('requires explicit authorisation, persists state and streams', async () => {
-    const { app } = await buildServer({ dbPath: ':memory:', simulation: false });
+    const { app } = await buildServer({ dbPath: ':memory:', resultsDir: ':memory:' });
     const dir = temp();
     expect(
       (await app.inject({ method: 'POST', url: '/api/sources/local', payload: { dir } }))
@@ -108,20 +108,15 @@ describe('API', () => {
         .statusCode,
     ).toBe(400);
     const sources = (await app.inject({ url: '/api/sources' })).json();
-    expect(sources.officialApi.available).toBe(false);
-    expect(
-      (await app.inject({ method: 'POST', url: '/api/simulate/meeting', payload: {} })).statusCode,
-    ).toBe(409);
-    await app.inject({
-      method: 'POST',
-      url: '/api/sources/simulation',
-      payload: { enabled: true },
-    });
-    expect(
-      (await app.inject({ method: 'POST', url: '/api/simulate/meeting', payload: {} })).statusCode,
-    ).toBe(200);
-    const evs = (await app.inject({ url: '/api/events' })).json().events as BotEvent[];
-    expect(evs.some((e) => e.type === 'meeting_started' && e.source === 'simulated')).toBe(true);
+    expect(sources).not.toHaveProperty('simulation');
+    expect(sources).not.toHaveProperty('officialApi');
+    // Simulation, demo meetings and replay are gone.
+    for (const [method, url] of [
+      ['POST', '/api/sources/simulation'],
+      ['POST', '/api/simulate/meeting'],
+      ['GET', '/api/sessions'],
+    ] as const)
+      expect((await app.inject({ method, url, payload: {} })).statusCode, url).toBe(404);
     await app.close();
   });
 });

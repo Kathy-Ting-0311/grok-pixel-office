@@ -1,25 +1,20 @@
 import { useEffect } from 'react';
 import { create } from 'zustand';
-import { botById } from '../../../shared/roster';
-import { api, resultsApi, type ResultEntry, type ResultRecord } from '../api';
+import { api, resultsApi, resultsSignal, type ResultDetail, type ResultEntry } from '../api';
 import { useStore } from '../store';
 
-// Shared state for the Results board and the completion pop-up. Updates are event-driven:
-// task_completed / task_failed events for placed tasks arrive over the existing SSE stream.
+// Shared state for the Results workspace. The server syncs finished OpenMausBot turns and pushes a
+// `results` event over SSE; the list is then re-read. Nothing here invents a result.
 
 type ResultsState = {
   entries: ResultEntry[];
   keep: number;
   loaded: boolean;
   error: string | null;
-  records: Record<number, ResultRecord>;
-  /** Board selection. */
+  records: Record<number, ResultDetail>;
   selected?: number;
-  /** Completion pop-up queue (result ids, oldest first) and the one on screen. */
-  popup: number[];
-  popupIndex: number;
   refresh: () => Promise<void>;
-  load: (id: number) => Promise<ResultRecord | undefined>;
+  load: (id: number) => Promise<ResultDetail | undefined>;
   markRead: (id: number) => void;
   openBoard: (id?: number) => void;
 };
@@ -33,8 +28,6 @@ export const useResults = create<ResultsState>((set, get) => ({
   loaded: false,
   error: null,
   records: {},
-  popup: [],
-  popupIndex: 0,
   refresh: async () => {
     if (!api.backend) return;
     try {
@@ -55,64 +48,59 @@ export const useResults = create<ResultsState>((set, get) => ({
     }
   },
   markRead: (id) => {
-    // The pop-up can show a result before the list has loaded it, so always tell the server.
     if (readHere.has(id) || get().entries.find((x) => x.id === id)?.read) return;
     readHere.add(id);
     set((s) => ({ entries: s.entries.map((x) => (x.id === id ? { ...x, read: true } : x)) }));
     void resultsApi.patch(id, { read: true }).catch(() => undefined);
   },
   openBoard: (id) => {
-    set({ selected: id ?? get().selected, popup: [], popupIndex: 0 });
+    set({ selected: id ?? get().selected });
     useStore.getState().openModal('results');
   },
 }));
 
-const inApp = () => document.visibilityState === 'visible' && document.hasFocus();
-
-/** Mount once: loads the index and reacts to finished placed tasks. */
+/** Mount once: loads the list, re-reads it when the server syncs a turn, and announces finished ones. */
 export function useResultsSync() {
   useEffect(() => {
-    if (!api.backend) return;
-    const st = useResults.getState;
-    void st().refresh();
-    const seen = new Set<string>();
-    // Events replayed in the connect snapshot are old news: they show as unread on the board instead.
-    const openedAt = Date.now() - 500;
-    let t: number | undefined;
-    const off = useStore.subscribe((s, prev) => {
-      if (s.events === prev.events || s.mode !== 'live') return;
-      for (const e of s.events.slice(-12)) {
-        const id = e.payload?.placedTaskId as number | undefined;
-        if (id === undefined || (e.type !== 'task_completed' && e.type !== 'task_failed')) continue;
-        const at = Date.parse(e.timestamp);
-        if (seen.has(e.id) || at < openedAt || Date.now() - at > 15000) continue;
-        seen.add(e.id);
-        clearTimeout(t);
-        t = window.setTimeout(() => void st().refresh(), 120);
-        const name = botById(e.botId)?.name.split(' ')[0] ?? e.botId;
-        const title = String(e.payload.title ?? `Task #${id}`);
-        const open = () => st().openBoard(id);
-        if (e.type === 'task_failed') {
-          if (e.payload.status !== 'cancelled')
-            useStore
-              .getState()
-              .toast(`#${id} ${title} failed (${name})`, 'warn', { label: 'Open', run: open });
-          continue;
-        }
-        const pref = useStore.getState().settings.popupOnCompletion;
-        if (pref === 'always' || (pref === 'focused' && inApp())) {
-          void st().load(id);
-          // One window only: add to the queue; the open pop-up shows "1 of N".
-          useResults.setState((r) => (r.popup.includes(id) ? r : { popup: [...r.popup, id] }));
-        } else
-          useStore
-            .getState()
-            .toast(`#${id} ${title} is done (${name})`, 'good', { label: 'Open', run: open });
+    let timer: number | undefined;
+    let first = true;
+    const known = new Map<number, string>();
+    const reload = async () => {
+      const st = useResults.getState();
+      await st.refresh();
+      const entries = useResults.getState().entries;
+      const quiet = first;
+      first = false;
+      for (const e of entries) {
+        const before = known.get(e.id);
+        known.set(e.id, e.status);
+        // Only announce what finished while the office is open (never the backlog on load).
+        if (quiet || e.status === 'running' || before === e.status || (before === undefined && e.read)) continue;
+        if (before === undefined && Date.now() - Date.parse(e.time) > 120_000) continue;
+        if (!useStore.getState().settings.notifyResults) continue;
+        // Refresh an open detail so new files show without reopening it.
+        if (useResults.getState().records[e.id]) void st.load(e.id);
+        useStore
+          .getState()
+          .toast(
+            `${e.botName}: ${e.title} ${e.status === 'failed' ? 'failed' : 'is done'}${e.artifacts ? ` · ${e.artifacts} file${e.artifacts > 1 ? 's' : ''}` : ''}`,
+            e.status === 'failed' ? 'warn' : 'good',
+            { label: 'Open', run: () => useResults.getState().openBoard(e.id) },
+          );
       }
-    });
+    };
+    const onSignal = () => {
+      clearTimeout(timer);
+      timer = window.setTimeout(() => void reload(), 150);
+    };
+    resultsSignal.listeners.add(onSignal);
+    // The server may already be up before this hook mounts; poll gently as a fallback to SSE.
+    const slow = window.setInterval(onSignal, 30_000);
+    onSignal();
     return () => {
-      off();
-      clearTimeout(t);
+      resultsSignal.listeners.delete(onSignal);
+      clearTimeout(timer);
+      clearInterval(slow);
     };
   }, []);
 }

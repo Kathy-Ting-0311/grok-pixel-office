@@ -384,10 +384,10 @@ export const Character = memo(function Character({
 });
 
 /** Standalone preview used by the customisation panel (no brain; idles in place). */
-export function PreviewCharacter({ bot, appearance }: { bot: Bot; appearance: Appearance }) {
+export function PreviewCharacter({ bot, appearance, rotate = true }: { bot: Bot; appearance: Appearance; rotate?: boolean }) {
   const group = useRef<THREE.Group>(null);
   useFrame((_, dt) => {
-    if (group.current) group.current.rotation.y += dt * 0.6;
+    if (group.current && rotate) group.current.rotation.y += dt * 0.6;
   });
   const hair = hairParts(appearance);
   const hat = hatParts(appearance, bot.color);

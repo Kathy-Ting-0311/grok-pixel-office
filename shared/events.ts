@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { botEventTypes, type BotEvent, type EventSource, type Meeting, type Task, type TaskStatus } from './types';
 
-export const eventSourceSchema = z.enum(['real', 'simulated', 'replayed', 'unknown']);
+export const eventSourceSchema = z.enum(['real', 'simulated', 'unknown']);
 export const botEventSchema = z.object({
   id: z.string().min(1).max(200),
   botId: z.string().min(1).max(200),
@@ -22,7 +22,7 @@ export function classifySource(claimed: unknown, allowReal: boolean): EventSourc
   return 'unknown';
 }
 
-/** Order by timestamp, then id, so replay and reducers are deterministic. */
+/** Order by timestamp, then id, so reducers are deterministic. */
 export const compareEvents = (a: BotEvent, b: BotEvent) => {
   const d = Date.parse(a.timestamp) - Date.parse(b.timestamp);
   return d !== 0 ? d : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
@@ -58,7 +58,7 @@ export const emptyTaskState = (): TaskState => ({
   tasks: {},
   meetings: {},
   botStatus: {},
-  lastEventAt: { real: undefined, simulated: undefined, replayed: undefined, unknown: undefined },
+  lastEventAt: { real: undefined, simulated: undefined, unknown: undefined },
   applied: 0,
 });
 

@@ -1,93 +1,60 @@
-import type { Appearance, Bot } from './types';
+import type { Appearance, Bot, Trait } from './types';
 
 /**
- * Roster carried over unchanged (IDs, names, roles, colours, specialties, teams)
- * from ~/Projects/grok-3d-office/shared/simulation.ts. No production Bots are invented here.
- * `trait` is a cosmetic personality for idle animation only; it never touches real Bot behaviour.
+ * No built-in characters: the office starts empty and shows only Bots synced from OpenMausBot.
+ * `syncedBot` gives each one a stable, id-derived appearance. `trait` is a cosmetic personality
+ * for idle animation only; it never touches real Bot behaviour.
  */
-export const roster: Bot[] = [
-  {
-    id: 'mock-chief-01',
-    name: 'Coz',
-    role: 'Chief / Team Leader',
-    specialty: 'Direction & coordination',
-    color: '#60A5FA',
-    personalityText: 'Calm, decisive; always connects the next step.',
-    trait: 'calm',
-    isChief: true,
-    team: 'Management & Quality',
-  },
-  {
-    id: 'mock-review-06',
-    name: 'Miu Natcha',
-    role: 'Reviewer',
-    specialty: 'Quality & review',
-    color: '#FB923C',
-    personalityText: 'Careful and candid; checks every handoff.',
-    trait: 'focused',
-    isChief: false,
-    team: 'Management & Quality',
-  },
-  {
-    id: 'mock-execution-04',
-    name: 'Lena Lalina',
-    role: 'Execution Specialist',
-    specialty: 'Captions & stories',
-    color: '#FBBF24',
-    personalityText: 'Expressive and focused; turns plans into stories.',
-    trait: 'energetic',
-    isChief: false,
-    team: 'Content & Creative',
-  },
-  {
-    id: 'mock-visual-05',
-    name: 'Oom Eisaya',
-    role: 'Visual Designer',
-    specialty: 'Artwork & direction',
-    color: '#F472B6',
-    personalityText: 'Curious and visual; prefers showing a concept.',
-    trait: 'curious',
-    isChief: false,
-    team: 'Content & Creative',
-  },
-  {
-    id: 'mock-research-02',
-    name: 'Krystal',
-    role: 'Research Specialist',
-    specialty: 'Music discovery',
-    color: '#2DD4BF',
-    personalityText: 'Methodical and inquisitive; shares her notes.',
-    trait: 'focused',
-    isChief: false,
-    team: 'Research & Strategy',
-  },
-  {
-    id: 'mock-strategy-03',
-    name: 'Piploy',
-    role: 'Strategy Specialist',
-    specialty: 'Audience & planning',
-    color: '#A3C96A',
-    personalityText: 'Thoughtful and practical; makes room for discovery.',
-    trait: 'sociable',
-    isChief: false,
-    team: 'Research & Strategy',
-  },
-];
+export const baseRoster: readonly Bot[] = [];
 
-export const botById = (id: string) => roster.find((b) => b.id === id);
+/**
+ * The office's current staff: Bots synced from OpenMausBot. Mutated in place by `hireBot` /
+ * `retireBot` so every existing `roster` reader sees the same list.
+ */
+export const roster: Bot[] = [...baseRoster];
+/** Bots that left. Kept so historical tasks and conversations still show their names. */
+const former = new Map<string, Bot>();
+export const isBaseBot = (id: string) => baseRoster.some((b) => b.id === id);
 
-const presets: Record<string, Partial<Appearance>> = {
-  'mock-chief-01': { hairStyle: 'short', hairColor: '#2B2118', top: 'suit', accessory: 'tie', glasses: 'square' },
-  'mock-review-06': { hairStyle: 'bob', hairColor: '#5B3A29', top: 'shirt', glasses: 'round', accessory: 'badge' },
-  'mock-execution-04': { hairStyle: 'long', hairColor: '#A0522D', top: 'dress', hat: 'none', expression: 'wink', idle: 'bounce' },
-  'mock-visual-05': { hairStyle: 'bun', hairColor: '#1F1A17', top: 'hoodie', hat: 'beanie', idle: 'look' },
-  'mock-research-02': { hairStyle: 'spiky', hairColor: '#E8C170', top: 'shirt', glasses: 'round', expression: 'focused' },
-  'mock-strategy-03': { hairStyle: 'short', hairColor: '#3B2A20', top: 'hoodie', hat: 'cap', accessory: 'backpack', idle: 'stretch' },
-};
+export const botById = (id: string) => roster.find((b) => b.id === id) ?? former.get(id);
+
+export function hireBot(bot: Bot) {
+  former.delete(bot.id);
+  const i = roster.findIndex((b) => b.id === bot.id);
+  if (i >= 0) roster[i] = bot;
+  else roster.push(bot);
+}
+
+export function retireBot(id: string) {
+  const i = roster.findIndex((b) => b.id === id);
+  if (i < 0 || isBaseBot(id)) return;
+  former.set(id, roster[i]);
+  roster.splice(i, 1);
+}
+
+const palette = ['#818CF8', '#34D399', '#F87171', '#FACC15', '#38BDF8', '#C084FC', '#FB7185', '#4ADE80'];
+const traits: Trait[] = ['energetic', 'calm', 'curious', 'sociable', 'focused'];
+export const hashId = (id: string) => [...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+
+/** A character for a Bot synced from OpenMausBot. Cosmetics are derived from the id (stable). */
+export function syncedBot(b: { id: string; name: string; role?: string; department?: string; bio?: string }): Bot {
+  const h = hashId(b.id);
+  return {
+    id: b.id,
+    name: b.name || 'New Bot',
+    role: b.role || 'OpenMausBot',
+    specialty: 'OpenMausBot',
+    color: palette[h % palette.length],
+    personalityText: b.bio || 'Joined from OpenMausBot.',
+    trait: traits[(h >>> 3) % traits.length],
+    isChief: false,
+    team: b.department || 'OpenMausBot',
+  };
+}
 
 const skins = ['#F6D2B5', '#E8B894', '#C98E66', '#9A6546', '#F1C9A5', '#D7A27C'];
 
-export function defaultAppearance(bot: Bot, index = roster.indexOf(bot)): Appearance {
+export function defaultAppearance(bot: Bot, index = hashId(bot.id)): Appearance {
   return {
     hairStyle: 'short',
     hairColor: '#3B2A20',
@@ -101,6 +68,5 @@ export function defaultAppearance(bot: Bot, index = roster.indexOf(bot)): Appear
     accessory: 'none',
     expression: 'happy',
     idle: 'sway',
-    ...presets[bot.id],
   };
 }

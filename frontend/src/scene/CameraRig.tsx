@@ -25,7 +25,7 @@ export const cameraApi: {
   project?: (x: number, y: number, z: number) => { x: number; y: number };
 } = {};
 
-export function CameraRig() {
+export function CameraRig({ readOnly = false }: { readOnly?: boolean }) {
   const controls = useRef<MapControlsImpl>(null);
   const { camera, size, gl } = useThree();
   const layout = useStore((s) => s.layout);
@@ -167,13 +167,13 @@ export function CameraRig() {
       )
         return;
       const s = useStore.getState();
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+      if (!readOnly && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) s.redo();
         else s.undo();
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+      if (!readOnly && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
         s.redo();
         return;
@@ -193,7 +193,7 @@ export function CameraRig() {
         s.focus({ kind: 'bot', id: s.selection.id });
         s.setFollow(s.follow === s.selection.id ? undefined : s.selection.id);
       }
-      if (k === 'b') s.setMode(s.mode === 'build' ? 'live' : 'build');
+      if (k === 'b' && !readOnly) s.setMode(s.mode === 'build' ? 'live' : 'build');
       if (k === 'r' && s.mode === 'build')
         s.setBuild({ rot: ((s.build.rot + 1) % 4) as 0 | 1 | 2 | 3 });
       if (k === 'escape') {
@@ -233,7 +233,7 @@ export function CameraRig() {
       window.removeEventListener('keyup', up);
       window.removeEventListener('blur', blur);
     };
-  }, []);
+  }, [readOnly]);
 
   useFrame((_, dt) => {
     const c = controls.current;

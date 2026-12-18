@@ -1,13 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import { OfficeWorld } from '../../shared/behavior';
 import { createDefaultLayout, itemPoints, wallBetween } from '../../shared/layout';
-import { roster } from '../../shared/roster';
+import { assignDesk } from '../../shared/staffing';
 import { meetingSeats, allocateSeats } from '../../shared/meetings';
+import type { Trait } from '../../shared/types';
+
+const BOTS: { id: string; trait: Trait; isChief: boolean }[] = [
+  { id: 'bot-a', trait: 'calm', isChief: true },
+  { id: 'bot-b', trait: 'focused', isChief: false },
+  { id: 'bot-c', trait: 'energetic', isChief: false },
+  { id: 'bot-d', trait: 'sociable', isChief: false },
+];
 
 function makeWorld() {
-  const layout = createDefaultLayout();
+  let layout = createDefaultLayout();
+  for (const b of BOTS) {
+    const r = assignDesk(layout, b.id);
+    if ('error' in r) throw new Error(r.error);
+    layout = r.layout;
+  }
   const world = new OfficeWorld(layout, 3);
-  for (const b of roster) world.addBot(b.id, b.trait, b.isChief);
+  for (const b of BOTS) world.addBot(b.id, b.trait, b.isChief);
   return { world, layout };
 }
 const run = (world: OfficeWorld, seconds: number, each?: () => void) => {
@@ -20,7 +33,7 @@ const run = (world: OfficeWorld, seconds: number, each?: () => void) => {
 describe('character behaviour', () => {
   it('starts every Bot at its assigned desk', () => {
     const { world, layout } = makeWorld();
-    for (const b of roster) {
+    for (const b of BOTS) {
       const desk = itemPoints(
         layout.furniture.find((f) => f.uid === layout.deskAssignments[b.id])!,
       )[0];
@@ -31,7 +44,7 @@ describe('character behaviour', () => {
 
   it('walks to the desk and works when a task starts; celebrates then idles on completion', () => {
     const { world } = makeWorld();
-    const id = 'mock-strategy-03';
+    const id = 'bot-c';
     const b = world.brains.get(id)!;
     world.setDirective(id, { mode: 'idle' });
     run(world, 60); // let it wander away
@@ -89,7 +102,7 @@ describe('character behaviour', () => {
   it('gathers participants into meeting seats', () => {
     const { world, layout } = makeWorld();
     const seats = meetingSeats(layout);
-    const parts = ['mock-chief-01', 'mock-review-06', 'mock-research-02'];
+    const parts = ['bot-a', 'bot-b', 'bot-c'];
     const alloc = allocateSeats(parts, seats);
     for (const p of parts)
       world.setDirective(p, { mode: 'meeting', meetingId: 'm1', seatId: alloc.seats[p] });
@@ -105,7 +118,7 @@ describe('character behaviour', () => {
 
   it('re-routes when the layout changes under a walking Bot', () => {
     const { world, layout } = makeWorld();
-    const id = 'mock-visual-05';
+    const id = 'bot-d';
     world.setDirective(id, { mode: 'meeting', meetingId: 'm', seatId: meetingSeats(layout)[0].id });
     run(world, 0.5);
     const changed = {
@@ -118,5 +131,30 @@ describe('character behaviour', () => {
     world.setLayout(changed);
     run(world, 40);
     expect(world.brains.get(id)!.pose).toBe('sit');
+  });
+});
+
+describe('department rooms', () => {
+  it('moves a bot to a vacant desk in its department room, keeps it there, and keeps its desk when the room is full', async () => {
+    const { deskInRoom } = await import('../../shared/staffing');
+    let layout = createDefaultLayout();
+    const first = assignDesk(layout, 'bot-a');
+    if ('error' in first) throw new Error(first.error);
+    layout = first.layout;
+    // The default Common Area has no space for a new workstation: the bot keeps the desk it has.
+    expect(assignDesk(layout, 'bot-a', true, 'room-common')).toMatchObject({ outcome: 'kept', uid: first.uid });
+    // A free workstation inside the room: the bot moves there.
+    layout = { ...layout, furniture: [...layout.furniture, { uid: 'desk-common', catalogId: 'workstation', x: 13, z: 8, rot: 0 }] };
+    const placed = layout.furniture.find((f) => f.uid === 'desk-common')!;
+    expect(deskInRoom(layout, placed, 'room-common')).toBe(true);
+    const moved = assignDesk(layout, 'bot-a', true, 'room-common');
+    if ('error' in moved) throw new Error(moved.error);
+    expect(moved).toMatchObject({ outcome: 'moved', uid: 'desk-common' });
+    expect(moved.layout.deskAssignments['bot-a']).toBe('desk-common');
+    expect(Object.values(moved.layout.deskAssignments)).not.toContain(first.uid);
+    expect(assignDesk(moved.layout, 'bot-a', true, 'room-common')).toMatchObject({ outcome: 'kept', uid: 'desk-common' });
+    // An unknown room is ignored.
+    const other = assignDesk(moved.layout, 'bot-b', true, 'no-such-room');
+    expect('error' in other ? other.error : other.outcome).not.toBe('moved');
   });
 });

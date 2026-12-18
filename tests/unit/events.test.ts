@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   applyEvent,
   classifySource,
-  compareEvents,
   Deduper,
   emptyTaskState,
   reduceEvents,
@@ -11,9 +10,6 @@ import {
   filterTasks,
   botEventSchema,
 } from '../../shared/events';
-import { ReplayEngine, asReplayed, findGaps, splitSessions } from '../../shared/replay';
-import { SimulationProvider } from '../../shared/simProvider';
-import { roster } from '../../shared/roster';
 import { layoutBubbles } from '../../shared/bubbles';
 import { applyGameEvent, emptyProgression } from '../../shared/progression';
 import type { BotEvent } from '../../shared/types';
@@ -123,56 +119,6 @@ describe('deduplication & classification', () => {
   });
 });
 
-describe('replay', () => {
-  const events = [
-    ev('b', 'task_started', 2000),
-    ev('a', 'task_created', 1000),
-    ev('c', 'task_completed', 400000),
-  ];
-  it('orders by timestamp then id and replays in order', () => {
-    const r = new ReplayEngine(events);
-    expect(r.events.map((e) => e.id)).toEqual(['a', 'b', 'c']);
-    expect(r.advance(1500, 1).map((e) => e.id)).toEqual(['a', 'b']);
-    expect(r.advance(1000, 4).map((e) => e.id)).toEqual([]);
-    expect(r.seek(500000).map((e) => e.id)).toEqual(['a', 'b', 'c']);
-    expect(r.seek(1500).map((e) => e.id)).toEqual(['a']);
-  });
-  it('shows gaps and splits sessions instead of inventing activity', () => {
-    expect(findGaps(events)).toHaveLength(1);
-    expect(splitSessions([...events, ev('d', 'message', 400000 + 20 * 60000)])).toHaveLength(2);
-    expect(compareEvents(events[0], events[0])).toBe(0);
-  });
-  it('relabels as replayed while keeping the original source', () => {
-    const r = asReplayed(events[0]);
-    expect(r.source).toBe('replayed');
-    expect(r.payload.originalSource).toBe('real');
-  });
-});
-
-describe('simulation provider', () => {
-  it('emits only simulated events with a valid lifecycle', () => {
-    const start = Date.parse('2026-01-01T00:00:00Z');
-    const history = SimulationProvider.demoHistory(roster, start, 10 * 60000);
-    expect(history.length).toBeGreaterThan(50);
-    expect(history.every((e) => e.source === 'simulated')).toBe(true);
-    expect(history.every((e) => botEventSchema.safeParse(e).success)).toBe(true);
-    const s = reduceEvents(history);
-    const tasks = Object.values(s.tasks);
-    expect(tasks.some((t) => t.status === 'completed')).toBe(true);
-    // Each completion was preceded by a start of the same task.
-    for (const t of tasks.filter((t) => t.status === 'completed'))
-      expect(t.startedAt).toBeDefined();
-    expect(new Set(history.map((e) => e.id)).size).toBe(history.length);
-    expect(history.some((e) => e.type === 'meeting_started')).toBe(true);
-  });
-  it('supports user-triggered meetings', () => {
-    const sim = new SimulationProvider(roster, { now: 0 });
-    const evs = sim.startMeeting(1000);
-    expect(evs[0]).toMatchObject({ type: 'meeting_started', source: 'simulated' });
-    expect(sim.startMeeting(2000)).toEqual([]);
-  });
-});
-
 describe('speech bubble layout', () => {
   const vp = { width: 800, height: 600 };
   it('does not overlap visible bubbles', () => {
@@ -204,10 +150,9 @@ describe('speech bubble layout', () => {
 });
 
 describe('game layer separation', () => {
-  it('ignores unknown and replayed events for rewards', () => {
+  it('ignores unknown events for rewards', () => {
     const p = emptyProgression();
     expect(applyGameEvent(p, ev('1', 'task_completed', 1, { source: 'unknown' }))).toBe(p);
-    expect(applyGameEvent(p, ev('1', 'task_completed', 1, { source: 'replayed' }))).toBe(p);
     expect(
       applyGameEvent(p, ev('1', 'task_completed', 1, { source: 'simulated' })).coins,
     ).toBeGreaterThan(p.coins);

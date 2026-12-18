@@ -77,29 +77,15 @@ export function openStore(path: string) {
       ) as Row[];
       return rows.map(toEvent).reverse();
     },
-    range(fromMs: number, toMs: number, limit = 20000): BotEvent[] {
-      return (
-        db
-          .prepare(
-            'SELECT * FROM events WHERE ts_ms >= ? AND ts_ms <= ? ORDER BY ts_ms ASC, id ASC LIMIT ?',
-          )
-          .all(fromMs, toMs, limit) as Row[]
-      ).map(toEvent);
-    },
-    timestamps(limit = 100000) {
-      return db
-        .prepare('SELECT id, ts, source, ts_ms FROM events ORDER BY ts_ms ASC LIMIT ?')
-        .all(limit) as { id: string; ts: string; source: EventSource; ts_ms: number }[];
-    },
     count() {
       return (db.prepare('SELECT COUNT(*) AS n FROM events').get() as { n: number }).n;
     },
-    /** Keep the store bounded: drop the oldest simulated events beyond `max`. */
+    /** Keep the store bounded: drop the oldest events beyond `max`. */
     prune(max = 100000) {
       const n = this.count();
       if (n > max)
         db.prepare(
-          "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE source = 'simulated' ORDER BY ts_ms ASC LIMIT ?)",
+          'DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY ts_ms ASC LIMIT ?)',
         ).run(n - max);
     },
     getState<T>(key: string): T | undefined {

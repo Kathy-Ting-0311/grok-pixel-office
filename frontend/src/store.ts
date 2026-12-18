@@ -21,7 +21,7 @@ import type {
 } from '../../shared/types';
 
 export type Season = 'spring' | 'summer' | 'autumn' | 'winter';
-export type Mode = 'live' | 'build' | 'replay';
+export type Mode = 'live' | 'build';
 export type Selection =
   | { kind: 'bot'; id: string }
   | { kind: 'furniture'; uid: string }
@@ -29,14 +29,20 @@ export type Selection =
   | null;
 export type Modal =
   | null
-  | 'tasks'
-  | 'meeting'
-  | 'replay'
   | 'settings'
   | 'achievements'
   | 'customize'
   | 'help'
-  | 'results';
+  | 'results'
+  | 'new-bot'
+  | 'new-chat'
+  | 'new-group'
+  | 'departments'
+  | 'templates'
+  | 'import'
+  | 'group-chat'
+  | 'group-settings'
+  | 'department-settings';
 export type BuildTool = 'select' | 'place' | 'floor' | 'room' | 'wall' | 'erase';
 export type Quality = 'low' | 'medium' | 'high';
 
@@ -51,8 +57,8 @@ export type Settings = {
   maxBubbles: number;
   showStats: boolean;
   enableRotate: boolean;
-  /** Completion pop-up: always, only while this tab is visible and focused, or never (toast instead). */
-  popupOnCompletion: 'always' | 'focused' | 'off';
+  /** A toast when an OpenMausBot task finishes and its result is synced. */
+  notifyResults: boolean;
   audio: {
     enabled: boolean;
     muted: boolean;
@@ -81,7 +87,7 @@ export const defaultSettings = (): Settings => ({
   maxBubbles: 4,
   showStats: false,
   enableRotate: true,
-  popupOnCompletion: 'always',
+  notifyResults: true,
   audio: {
     enabled: false,
     muted: false,
@@ -92,10 +98,9 @@ export const defaultSettings = (): Settings => ({
   },
 });
 
-export type Connection = 'connecting' | 'backend' | 'fallback' | 'token-needed';
+export type Connection = 'connecting' | 'backend' | 'fallback';
 
 export type SourcesStatus = {
-  simulation: { enabled: boolean; startedAt?: string };
   localCache: {
     state: 'disabled' | 'watching' | 'error';
     dir?: string;
@@ -108,7 +113,6 @@ export type SourcesStatus = {
     lastEventAt?: string;
     lastError?: string;
   };
-  officialApi: { available: false; reason: string };
   storedEvents: number;
 };
 
@@ -121,24 +125,22 @@ export type Bubble = {
   id: string;
 };
 
-export type ReplayState = {
-  label: string;
-  events: BotEvent[];
-  start: number;
-  end: number;
-  time: number;
-  playing: boolean;
-  speed: number;
-  state: TaskState;
-  demo: boolean;
-};
-
 type CameraRequest = {
   kind: 'bot' | 'room' | 'reset' | 'tile';
   id?: string;
   x?: number;
   z?: number;
   nonce: number;
+};
+
+/** Pixel notification for a Bot joining or leaving (Grok Bot Desktop staff sync). */
+export type StaffNotice = {
+  id: number;
+  kind: 'joined' | 'left';
+  botId: string;
+  name: string;
+  role?: string;
+  color: string;
 };
 
 export type Toast = {
@@ -155,7 +157,6 @@ type Store = {
   live: TaskState;
   conversations: ConversationLine[];
   bubbles: Record<string, Bubble>;
-  replay?: ReplayState;
 
   layout: OfficeLayout;
   past: OfficeLayout[];
@@ -167,6 +168,15 @@ type Store = {
   mode: Mode;
   selection: Selection;
   modal: Modal;
+  /** The OpenMausBot room open in the group chat window. */
+  groupChatId?: string;
+  /** The group chat or department (stable id) the open settings dialog edits. */
+  editTarget?: string;
+  openEditor: (m: 'group-settings' | 'department-settings', id: string) => void;
+  /** Fields New Bot starts with (from a template). Cleared when New Bot closes. */
+  newBotPrefill?: import('../../shared/quickCreate').TemplateInput;
+  openGroupChat: (id: string) => void;
+  openNewBot: (prefill?: import('../../shared/quickCreate').TemplateInput) => void;
   leftOpen: boolean;
   rightOpen: boolean;
   follow?: string;
@@ -182,7 +192,12 @@ type Store = {
     warning?: string;
   };
   toasts: Toast[];
-  simClockStart: number;
+  /** Bumped whenever the roster (shared/roster.ts) gains or loses a Bot, so lists re-render. */
+  rosterVersion: number;
+  /** Last roster change this office has shown (persisted: no repeat notices after a reload). */
+  staff: { ackSeq?: number };
+  notices: StaffNotice[];
+  notice: (n: Omit<StaffNotice, 'id'>) => void;
 
   ingest: (events: BotEvent[], opts?: { snapshot?: boolean }) => void;
   setConnection: (c: Connection) => void;
@@ -208,9 +223,6 @@ type Store = {
   toggleRight: () => void;
   toast: (text: string, tone?: Toast['tone'], action?: Toast['action']) => void;
 
-  startReplay: (r: Omit<ReplayState, 'time' | 'playing' | 'speed' | 'state'>) => void;
-  setReplay: (p: Partial<ReplayState>) => void;
-  stopReplay: () => void;
 };
 
 const LS = 'pixel-office:v1:';
@@ -267,7 +279,14 @@ export const useStore = create<Store>((set, get) => ({
   rightOpen: false,
   build: { tool: 'select', rot: 0, floor: 'wood', wallKind: 'wall' },
   toasts: [],
-  simClockStart: Date.now(),
+  rosterVersion: 0,
+  staff: loadLocal<{ ackSeq?: number }>('staff') ?? {},
+  notices: [],
+  notice: (n) => {
+    const id = ++toastId;
+    set((s) => ({ notices: [...s.notices, { ...n, id }].slice(-4) }));
+    setTimeout(() => set((s) => ({ notices: s.notices.filter((x) => x.id !== id) })), 6500);
+  },
 
   ingest: (incoming, opts) => {
     if (!incoming.length) return;
@@ -283,7 +302,10 @@ export const useStore = create<Store>((set, get) => ({
     for (const e of fresh) {
       live = applyEvent(live, e);
       if (!opts?.snapshot) progression = applyGameEvent(progression, e);
-      const recent = now - Date.parse(e.timestamp) < 20000;
+      // Live replies are polled a few seconds after they are written; allow a longer window so a reply
+      // that was read late (paused tab, slow poll) still gets a bubble.
+      const liveMessage = e.type === 'message' && e.payload.kind === 'mausbot-live';
+      const recent = now - Date.parse(e.timestamp) < (liveMessage ? 120000 : 20000);
       const text = typeof e.payload.text === 'string' ? e.payload.text : undefined;
       if (e.type === 'message' && text) {
         conversations.push({
@@ -295,7 +317,7 @@ export const useStore = create<Store>((set, get) => ({
           meetingId: e.payload.meetingId as string | undefined,
           taskId: e.taskId,
         });
-        if (recent && s.mode !== 'replay')
+        if (recent)
           bubbles[e.botId] = {
             id: `b${bubbleSeq++}`,
             botId: e.botId,
@@ -305,7 +327,7 @@ export const useStore = create<Store>((set, get) => ({
             until: now + Math.min(9000, 2800 + text.length * 55),
           };
       }
-      if (e.type === 'task_started' && recent && s.mode !== 'replay') {
+      if (e.type === 'task_started' && recent) {
         const title = typeof e.payload.title === 'string' ? e.payload.title : 'New task';
         bubbles[e.botId] = {
           id: `b${bubbleSeq++}`,
@@ -395,7 +417,10 @@ export const useStore = create<Store>((set, get) => ({
       rightOpen: selection ? true : s.rightOpen,
       leftOpen: selection && isNarrow() ? false : s.leftOpen,
     })),
-  openModal: (modal) => set({ modal }),
+  openModal: (modal) => set(modal === 'new-bot' ? { modal } : { modal, newBotPrefill: undefined }),
+  openGroupChat: (id) => set({ modal: 'group-chat', groupChatId: id }),
+  openEditor: (modal, id) => set({ modal, editTarget: id }),
+  openNewBot: (prefill) => set({ modal: 'new-bot', newBotPrefill: prefill }),
   setBuild: (p) => set((s) => ({ build: { ...s.build, ...p } })),
   focus: (r) => set({ camera: { ...r, nonce: Math.random() } }),
   setFollow: (follow) => set({ follow }),
@@ -418,24 +443,10 @@ export const useStore = create<Store>((set, get) => ({
     );
   },
 
-  startReplay: (r) =>
-    set({
-      mode: 'replay',
-      replay: { ...r, time: r.start - 1, playing: false, speed: 1, state: emptyTaskState() },
-      bubbles: {},
-      modal: null,
-    }),
-  setReplay: (p) => set((s) => (s.replay ? { replay: { ...s.replay, ...p } } : {})),
-  stopReplay: () => set({ mode: 'live', replay: undefined, bubbles: {} }),
 }));
-
-/** Task state currently on display (live monitoring or replay). */
-export const displayState = (s: Pick<Store, 'mode' | 'replay' | 'live'>) =>
-  s.mode === 'replay' && s.replay ? s.replay.state : s.live;
 
 export const sourceLabel: Record<EventSource, string> = {
   real: 'REAL',
   simulated: 'SIMULATED',
-  replayed: 'REPLAYED',
   unknown: 'UNKNOWN',
 };

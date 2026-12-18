@@ -1,3 +1,4 @@
+import { useLiveFlag } from '../live/liveFlag';
 import { useEffect, useState } from 'react';
 import {
   Camera,
@@ -5,14 +6,11 @@ import {
   ChevronRight,
   Crosshair,
   Hammer,
-  History,
-  ListChecks,
   RotateCcw,
   RotateCw,
   Settings,
   Shirt,
   Trophy,
-  Users,
   Volume2,
   VolumeX,
   ZoomIn,
@@ -23,13 +21,13 @@ import {
 import { taskStats } from '../../../shared/events';
 import { levelFor, xpForLevel } from '../../../shared/progression';
 import { roster } from '../../../shared/roster';
-import { displayState, isNarrow, useStore } from '../store';
-import { world } from '../systems/world';
+import { isNarrow, useStore } from '../store';
 import { audio } from '../systems/audio';
 import { cameraApi } from '../scene/CameraRig';
 import { resolveSeason, dayPhase } from '../scene/Environment';
-import { stateIcon, stateLabel } from '../scene/Overlay';
 import { ago } from './common';
+import { QuickCreateButton } from './QuickCreate';
+import { TeamList } from './TeamList';
 import { useResults } from './results';
 
 const seasonIcon = { spring: '🌸', summer: '☀️', autumn: '🍂', winter: '❄️' };
@@ -47,12 +45,16 @@ function useNarrow() {
 }
 
 export function TopBar() {
+  const live = useLiveFlag(s => s.enabled);
+  const activity = useLiveFlag(s => s.activity);
+  const liveState = activity?.state;
+  const reported = Object.values(activity?.bots ?? {});
   const narrow = useNarrow();
   const settings = useStore((s) => s.settings);
   const mode = useStore((s) => s.mode);
   const connection = useStore((s) => s.connection);
   const sources = useStore((s) => s.sources);
-  const state = useStore(displayState);
+  const state = useStore((s) => s.live);
   const progression = useStore((s) => s.progression);
   const [, tick] = useState(0);
   useEffect(() => {
@@ -68,49 +70,35 @@ export function TopBar() {
       : `${String(Math.floor(phase * 24)).padStart(2, '0')}:${String(Math.floor((phase * 1440) % 60)).padStart(2, '0')}`;
   const realCache = sources?.localCache.state === 'watching';
   const feed =
-    mode === 'replay'
+    connection === 'fallback'
       ? {
-          text: 'REPLAY',
-          short: 'REPLAY',
-          cls: 'bg-blue-600 text-white',
-          title: 'Showing historical events',
+          text: 'OFFLINE',
+          short: 'OFFLINE',
+          cls: 'bg-rose-600 text-white',
+          title: 'The local office server is not reachable. Retrying…',
         }
-      : connection === 'fallback'
-        ? {
-            text: 'BROWSER SIMULATION',
-            short: 'SIMULATED',
-            cls: 'bg-violet-600 text-white',
-            title: 'Local backend not reachable: fictional activity generated in this browser.',
-          }
-        : connection === 'token-needed'
+      : connection === 'connecting'
+        ? { text: 'CONNECTING…', short: 'CONNECTING…', cls: 'bg-stone-500 text-white', title: '' }
+        : live
           ? {
-              text: 'TOKEN NEEDED',
-              short: 'TOKEN',
-              cls: 'bg-amber-500 text-ink',
-              title: 'This server needs its access token. Nothing is simulated meanwhile.',
+              text: liveState === 'ok' ? 'LIVE' : 'LIVE · ' + (liveState ?? 'connecting').toUpperCase(),
+              short: liveState === 'ok' ? 'LIVE' : 'LIVE · ' + (liveState ?? 'connecting').toUpperCase(),
+              cls: liveState === 'ok' ? 'bg-emerald-600 text-white' : 'bg-stone-500 text-white',
+              title: 'OpenMausBot Live Control',
             }
-          : connection === 'connecting'
-          ? { text: 'CONNECTING…', short: 'CONNECTING…', cls: 'bg-stone-500 text-white', title: '' }
           : realCache
             ? {
-                text: sources?.simulation.enabled ? 'LOCAL CACHE + SIM' : 'LOCAL CACHE',
-                short: sources?.simulation.enabled ? 'CACHE + SIM' : 'CACHE',
+                text: 'LOCAL EVENTS',
+                short: 'EVENTS',
                 cls: 'bg-emerald-600 text-white',
                 title: `Watching ${sources?.localCache.dir}`,
               }
-            : sources?.simulation.enabled
-              ? {
-                  text: 'SIMULATION',
-                  short: 'SIMULATED',
-                  cls: 'bg-violet-600 text-white',
-                  title: 'No real data source authorised. All activity is fictional.',
-                }
-              : {
-                  text: 'NO SOURCE',
-                  short: 'NO SOURCE',
-                  cls: 'bg-stone-500 text-white',
-                  title: 'No provider is producing events.',
-                };
+            : {
+                text: 'NO SOURCE',
+                short: 'NO SOURCE',
+                cls: 'bg-stone-500 text-white',
+                title: 'OpenMausBot Live Control is off (ENABLE_MAUSBOT_LIVE_CONTROL) and no event folder is connected.',
+              };
   const level = levelFor(progression.officeXp);
   return (
     <header
@@ -130,7 +118,7 @@ export function TopBar() {
           aria-label="Office name"
         />
         <span className={`chip bg-ink text-cream ${mode === 'live' ? 'max-sm:!hidden' : ''}`}>
-          {mode === 'build' ? 'BUILD MODE' : mode === 'replay' ? 'REPLAY MODE' : 'LIVE VIEW'}
+          {mode === 'build' ? 'BUILD MODE' : 'LIVE VIEW'}
         </span>
         <span className={`chip ${feed.cls}`} title={feed.title} data-testid="feed-label">
           {narrow ? feed.short : feed.text}
@@ -142,12 +130,18 @@ export function TopBar() {
         )}
       </div>
       <div className="ml-auto flex shrink-0 items-center gap-1.5 text-xs font-bold sm:gap-3">
-        <span className="hidden lg:inline" title="Active tasks on display">
-          ⚙️ {stats.active} active
-        </span>
-        <span className="hidden lg:inline" title="Completed tasks on display">
-          ✅ {stats.completed} done
-        </span>
+        {live && mode === 'live' ? (
+          reported.length > 0 && (
+            <span className="hidden lg:inline" title="Current OpenMausBot status">
+              {reported.filter(v => v === 'working').length} working · {reported.filter(v => v.startsWith('waiting')).length} waiting
+            </span>
+          )
+        ) : (
+          <>
+            <span className="hidden lg:inline" title="Active tasks on display">⚙️ {stats.active} active</span>
+            <span className="hidden lg:inline" title="Completed tasks on display">✅ {stats.completed} done</span>
+          </>
+        )}
         <span
           className="hidden items-center gap-1 xl:flex"
           title={`Office level ${level} — cosmetic only`}
@@ -165,7 +159,7 @@ export function TopBar() {
         <span className="hidden lg:inline" title="Cosmetic coins">
           🪙 {progression.coins}
         </span>
-        <span title="Simulation clock" className="hidden font-pixel lg:inline">
+        <span title="Office clock" className="hidden font-pixel lg:inline">
           🕒 {clock}
         </span>
         <select
@@ -205,8 +199,8 @@ export function TopBar() {
 }
 
 export function LeftSidebar() {
+  useStore((s) => s.rosterVersion);
   const open = useStore((s) => s.leftOpen);
-  const state = useStore(displayState);
   const layout = useStore((s) => s.layout);
   const selection = useStore((s) => s.selection);
   const progression = useStore((s) => s.progression);
@@ -215,7 +209,6 @@ export function LeftSidebar() {
     const id = setInterval(() => tick((n) => n + 1), 500);
     return () => clearInterval(id);
   }, []);
-  const stats = taskStats(Object.values(state.tasks));
   if (!open)
     return (
       <button
@@ -233,13 +226,16 @@ export function LeftSidebar() {
     >
       <div className="mb-2 flex items-center justify-between">
         <h2 className="panel-title">Office overview</h2>
-        <button
-          className="btn !px-1"
-          onClick={() => useStore.getState().toggleLeft()}
-          aria-label="Collapse sidebar"
-        >
-          <ChevronLeft size={14} />
-        </button>
+        <span className="flex items-center gap-1">
+          <QuickCreateButton />
+          <button
+            className="btn !px-1"
+            onClick={() => useStore.getState().toggleLeft()}
+            aria-label="Collapse sidebar"
+          >
+            <ChevronLeft size={14} />
+          </button>
+        </span>
       </div>
       <div className="mb-3 grid grid-cols-3 gap-1 text-center text-[10px]">
         <div className="rounded border border-ink/30 bg-white p-1">
@@ -255,62 +251,7 @@ export function LeftSidebar() {
           <div className="text-base font-extrabold">{layout.furniture.length}</div>items
         </div>
       </div>
-      <h3 className="panel-title mb-1">Team</h3>
-      <ul className="mb-3 space-y-1">
-        {roster.map((b) => {
-          const brain = world.brains.get(b.id);
-          const st = brain?.state ?? 'IDLE';
-          const sel = selection?.kind === 'bot' && selection.id === b.id;
-          const hasDesk = !!layout.deskAssignments[b.id];
-          return (
-            <li key={b.id}>
-              <button
-                className={`flex w-full items-center gap-2 rounded-md border-2 px-2 py-1 text-left ${sel ? 'border-amber-500 bg-amber-50' : 'border-transparent hover:bg-paper'}`}
-                onClick={() => {
-                  const s = useStore.getState();
-                  s.select({ kind: 'bot', id: b.id });
-                  s.focus({ kind: 'bot', id: b.id });
-                }}
-                data-testid={`roster-${b.id}`}
-              >
-                <span
-                  className="h-6 w-6 shrink-0 rounded border-2 border-ink"
-                  style={{ background: b.color }}
-                />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-xs font-extrabold">{b.name}</span>
-                  <span className="block truncate text-[10px] text-stone-600">
-                    {b.role}
-                    {!hasDesk && ' · no desk'}
-                  </span>
-                </span>
-                <span className="text-[10px]" title={stateLabel[st]}>
-                  {stateIcon[st]} <span className="sr-only">{stateLabel[st]}</span>
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-      <h3 className="panel-title mb-1">Tasks</h3>
-      <button
-        className="mb-3 grid w-full grid-cols-4 gap-1 text-center text-[10px]"
-        onClick={() => useStore.getState().openModal('tasks')}
-        title="Open task dashboard"
-      >
-        <span className="rounded bg-amber-100 p-1">
-          <b className="block text-sm">{stats.active}</b>active
-        </span>
-        <span className="rounded bg-stone-100 p-1">
-          <b className="block text-sm">{stats.pending}</b>pending
-        </span>
-        <span className="rounded bg-emerald-100 p-1">
-          <b className="block text-sm">{stats.completed}</b>done
-        </span>
-        <span className="rounded bg-rose-100 p-1">
-          <b className="block text-sm">{stats.failed}</b>failed
-        </span>
-      </button>
+      <TeamList />
       <h3 className="panel-title mb-1">Rooms</h3>
       <ul className="space-y-0.5">
         {layout.rooms.map((r) => (
@@ -343,7 +284,7 @@ function ResultsButton() {
       className="btn relative"
       onClick={() => useResults.getState().openBoard()}
       data-testid="open-results"
-      title="Results board: outputs of finished tasks"
+      title="Results: finished OpenMausBot tasks and their files"
     >
       <Inbox size={14} /> <span className="max-sm:sr-only">Results</span>
       {unread > 0 && (
@@ -393,19 +334,6 @@ export function BottomToolbar() {
         title="Character customisation"
       >
         <Shirt size={14} /> <span className="max-sm:sr-only">Style</span>
-      </button>
-      <button className="btn" onClick={() => s().openModal('tasks')} data-testid="open-tasks">
-        <ListChecks size={14} /> <span className="max-sm:sr-only">Tasks</span>
-      </button>
-      <button className="btn" onClick={() => s().openModal('meeting')} data-testid="open-meeting">
-        <Users size={14} /> <span className="max-sm:sr-only">Meeting</span>
-      </button>
-      <button
-        className={`btn ${mode === 'replay' ? 'btn-active' : ''}`}
-        onClick={() => s().openModal('replay')}
-        data-testid="open-replay"
-      >
-        <History size={14} /> <span className="max-sm:sr-only">Replay</span>
       </button>
       <ResultsButton />
       <button className="btn" onClick={() => s().openModal('achievements')}>

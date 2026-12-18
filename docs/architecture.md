@@ -2,13 +2,23 @@
 
 ```
 backend/src/        Fastify (127.0.0.1 only), SSE stream, SQLite (node:sqlite)
-  index.ts          routes: /api/health, roster, sources, stream (SSE), events, sessions, state/:key
-  providers.ts      ProviderManager: Simulation (B), LocalCache (A), OfficialApiAdapter (C, unavailable)
+  index.ts          routes: /api/health, roster, sources, stream (SSE), events, state/:key, settings/info
+  providers.ts      ProviderManager: LocalCache (read-only event folder) + publish/broadcast
+  session.ts        per-boot session cookie guarding /api/artifacts and /api/results
+  artifacts.ts      ArtifactStore: workspace files by id, allowlist + content check, previews, tombstones
+  artifactRoutes.ts /api/artifacts (upload, file, preview, pin, delete) and /api/results
+  results.ts        ResultStore: one record per OpenMausBot turn (stable key), retention, export .md/.zip
+  mausbot/          official openmausbot CLI: adapter (poll, send, export, rooms, new chat, team apply),
+                    cli (argv allowlist), transcript, attachments (send files via --message-file),
+                    resultSync (export → results), quickCreate (departments, full New Bot, import,
+                    templates; /api/live-control/{departments,bots/full,chats,groups,import}, /api/templates)
   localCache.ts     read-only JSONL folder watcher (fs.watch + 3 s poll, offsets, rotation, dedupe)
   db.ts             events table (id PK → duplicate-proof) + kv app state
 shared/             pure TypeScript, unit-tested, used by backend, frontend and tests
   types.ts          BotEvent, Task, Room, Wall, FurnitureItem, OfficeLayout, Appearance, Meeting
-  roster.ts         the six Bots from grok-3d-office (IDs/names/roles/colours unchanged)
+  artifacts.ts      file types allowlist, attachment tags, size limits
+  results.ts        Result entry/record types
+  roster.ts         empty baseRoster + syncedBot (OpenMausBot bots get id-derived cosmetics)
   catalog.ts        data-driven furniture: footprint mask (B/S/F), interaction points, unlocks
   layout.ts         grid, rotation maths, nav grid with edge walls, validation, resize, default office
   pathfinding.ts    8-way A* (octile, no corner cutting, seat cost, dynamic penalties)
@@ -16,22 +26,33 @@ shared/             pure TypeScript, unit-tested, used by backend, frontend and 
   events.ts         zod schema, source classification, Deduper, task reducer, stats, filters
   meetings.ts       reachable meeting seats + deterministic seat allocation
   bubbles.ts        priority/collision layout for head labels and speech bubbles
-  replay.ts         sessions, gaps, ReplayEngine, REPLAYED relabelling
-  simProvider.ts    seeded simulation provider (+ demo history generator)
   progression.ts    cosmetic XP/coins/achievements/unlocks (separate from monitoring)
+  staffRoster.ts    OpenMausBot staff snapshot: baseline, joins, deletions confirmed after 2 complete discoveries
+  staffing.ts       one desk per Bot: reuse vacant → add workstation → expand office east (never shrinks);
+                    a department's linked room is preferred when it has space
+  quickCreate.ts    limits, bot config / template / import schemas for the + menu
 frontend/src/
-  store.ts          Zustand: live TaskState, replay TaskState, layout + undo/redo, appearances,
+  store.ts          Zustand: live TaskState, layout + undo/redo, appearances,
                     progression, settings, UI state. Persisted to SQLite kv + localStorage.
-  api.ts            SSE connection, browser-side simulation fallback, persistence
-  systems/world.ts  task/meeting state → brain directives; seat plans; replay clock
+  api.ts            SSE connection (offline retry), session, results/artifacts API, persistence
+  systems/world.ts  task/meeting state → brain directives; seat plans
   systems/audio.ts  procedural Web Audio engine (gesture-gated)
+  systems/staff.ts  SSE `roster` → hire/retire characters, desks, 新人入職 / 離開本公司 notices (once, ack persisted)
   scene/            R3F scene: CameraRig (ortho iso + MapControls), Floor (canvas atlas),
                     Walls (merged, camera-aware cutaway), Furniture (merged vertex-colour voxels,
                     animated screens/LEDs/steam/fish), Character (voxel chibi, procedural anims),
                     Environment (seasons, day/night, instanced trees, particles, clouds, sun),
                     BuildLayer (ghosts, painting, walls), Overlay (DOM labels, imperative positions)
-  ui/               TopBar, sidebars, toolbar, BuildPanel, Dashboard, Modals
+  live/             LiveMausBotTab (chat), Composer (paste/drop/attach), ThinkingDots, ModelPicker,
+                    workspace (departments, group chats, templates; refreshed every 10 s)
+  ui/               TopBar, sidebars, TeamList (departments, search), QuickCreate (+ menu) and
+                    QuickCreateModals, NewBotModal, toolbar, BuildPanel, Settings (6 tabs), ResultsBoard,
+                    Artifacts (gallery, cards, fullscreen viewer, copy image), Modals
 ```
+
+**Results flow.** Poll sees a turn's digest → `onTurnSettled` → `resultSync` exports the task to
+`<workspace>/tmp/export-*` → transcript → turns → `ArtifactStore.put` (stable id) +
+`ResultStore.upsertTurn` (stable key) → SSE `results` → the board and chat refresh.
 
 **Data flow.** Providers → `ProviderManager.publish` → SQLite (`INSERT OR IGNORE`) → SSE →
 `store.ingest` (client dedupe) → `applyEvent` reducer → `world.ts` derives directives
@@ -59,9 +80,9 @@ pixelation comes from the resolution scale.
 
 ## Known limitations
 
-- No real Grok Bot data is shown unless you authorise a folder of JSONL events. Grok Bot
-  has no documented event API or readable activity cache, and this app does not read its
-  private data.
+- Bot files reach the office only through `openmausbot export`, after a turn closes. A file a
+  bot sends mid-turn shows in chat once that turn's digest arrives.
+- The office never reads OpenMausBot's private data or Grok Bot credential stores.
 - Characters avoid each other with a soft path cost plus a short yield, not full crowd
   simulation, so brief overlaps can happen in tight aisles.
 - Character draw calls are not merged (~20 meshes per Bot). A skinned or instanced

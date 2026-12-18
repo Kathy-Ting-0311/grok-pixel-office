@@ -1,3 +1,4 @@
+import { useEmployeeDirectory } from '../systems/employeeProfiles';
 import { useEffect, useRef, useState } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
@@ -6,7 +7,7 @@ import { bubblePriority, layoutBubbles } from '../../../shared/bubbles';
 import { roster } from '../../../shared/roster';
 import type { VisualState } from '../../../shared/behavior';
 import type { EventSource } from '../../../shared/types';
-import { displayState, useStore } from '../store';
+import { useStore } from '../store';
 import { world } from '../systems/world';
 import { headAnchors } from './Character';
 
@@ -43,13 +44,11 @@ export const stateLabel: Record<VisualState, string> = {
 export const sourceClass: Record<EventSource, string> = {
   real: 'bg-emerald-600 text-white',
   simulated: 'bg-violet-600 text-white',
-  replayed: 'bg-blue-600 text-white',
   unknown: 'bg-stone-500 text-white',
 };
 const short: Record<EventSource, string> = {
   real: 'REAL',
   simulated: 'SIM',
-  replayed: 'REPLAY',
   unknown: '?',
 };
 
@@ -147,7 +146,7 @@ export function HeadLabels() {
   useEffect(() => {
     const tick = () => {
       const s = useStore.getState();
-      const state = displayState(s);
+      const state = s.live;
       const now = Date.now();
       setLabels(
         roster.map((b) => {
@@ -157,7 +156,7 @@ export function HeadLabels() {
             s.bubbles[b.id] && s.bubbles[b.id].until > now ? s.bubbles[b.id] : undefined;
           return {
             id: b.id,
-            name: b.name.split(' ')[0],
+            name: (useEmployeeDirectory.getState().entries[b.id]?.name || b.name).split(' ')[0],
             color: b.color,
             state: brain?.state ?? 'IDLE',
             task: task?.title,

@@ -1,12 +1,30 @@
+import { useEffect } from 'react';
 import { create } from 'zustand';
+import type { OfficeActivity } from '../../../shared/liveControl';
 
-/**
- * Whether the server runs Grok Bot Live Control. Set only from the SSE snapshot, which carries
- * `liveControl: true` only when the server-side flag is on, so the page makes no live-control
- * request at all while it is off. Never persisted.
- */
-export const useLiveFlag = create<{ enabled: boolean }>(() => ({ enabled: false }));
-
+export const useLiveFlag = create<{ enabled: boolean; activity?: OfficeActivity }>(() => ({ enabled: false }));
 export const setLiveControlEnabled = (enabled: boolean) => {
-  if (useLiveFlag.getState().enabled !== enabled) useLiveFlag.setState({ enabled });
+  if (useLiveFlag.getState().enabled !== enabled) useLiveFlag.setState({ enabled, activity: undefined });
 };
+
+/** One poll per office page serves both the team list and the selected conversation. */
+export function useActivitySync() {
+  const enabled = useLiveFlag(s => s.enabled);
+  useEffect(() => {
+    if (!enabled) return;
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      let activity: OfficeActivity | undefined;
+      try {
+        const r = await fetch('/api/live-control/activity', { signal: AbortSignal.timeout(10000) });
+        if (r.ok) activity = await r.json();
+      } catch { /* Show an unavailable status until a fresh read succeeds. */ }
+      if (closed) return;
+      useLiveFlag.setState({ activity });
+      timer = setTimeout(poll, 3000);
+    };
+    void poll();
+    return () => { closed = true; clearTimeout(timer); };
+  }, [enabled]);
+}

@@ -1,28 +1,36 @@
 import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { botById, roster } from '../../shared/roster';
-import { splitSessions } from '../../shared/replay';
-import type { BotEvent } from '../../shared/types';
+import { baseRoster as roster } from '../../shared/roster';
+import type { EmployeeDirectory } from '../../shared/employeeProfile';
+import type { RosterSnapshot } from '../../shared/staffRoster';
+import type { Appearance } from '../../shared/types';
 import { openStore } from './db';
 import { ProviderManager } from './providers';
-import { loadGrokConfig, redact, type GrokConfig } from './config';
-import { TaskQueue } from './tasks';
-import { ChatService } from './chat';
-import { generateImage, isImage, mimeOf, ResultStore } from './results';
-import type { runAgent } from './grok';
-import { loadLiveControlConfig, type LiveControlConfig } from './grokbot/config';
-import { createCliClient, type CliClient } from './grokbot/cli';
-import { GrokBotGatewayAdapter } from './grokbot/adapter';
-import { registerLiveControlRoutes } from './grokbot/routes';
-import { bridgeToOffice } from './grokbot/bridge';
-import { parseAgentMap } from './grokbot/mapping';
-import { hostGuarded, isLocalHost } from './hostCheck';
-import { registerDesktopRoutes } from './grokbot/desktopRoutes';
-import { DesktopTaskStore } from './grokbot/desktopTasks';
+import { loadOfficeConfig, redact, type OfficeConfig } from './config';
+import { ResultStore } from './results';
+import { ArtifactStore } from './artifacts';
+import { registerArtifactRoutes } from './artifactRoutes';
+import { registerSession } from './session';
+import { prepareMessage } from './mausbot/attachments';
+import { createResultSync } from './mausbot/resultSync';
+import { loadMausbotConfig, type MausbotConfig } from './mausbot/config';
+import { createCliClient, type CliClient } from './mausbot/cli';
+import { createHttpApi } from './mausbot/http';
+import { MausbotAdapter } from './mausbot/adapter';
+import { registerMausbotRoutes } from './mausbot/routes';
+import { bridgeToOffice } from './mausbot/bridge';
+import { parseAgentMap } from './mausbot/mapping';
+import { createRosterSync } from './mausbot/rosterSync';
+import {
+  createQuickCreate,
+  registerQuickCreateRoutes,
+  registerTemplateRoutes,
+} from './mausbot/quickCreate';
+import { hostGuarded, isAllowedHost, parsePublicHosts } from './hostCheck';
 
 const port = Number(process.env.OFFICE_PORT ?? 4319);
 const dbPath = process.env.OFFICE_DATABASE ?? resolve('data/office.db');
@@ -30,78 +38,50 @@ const production = process.env.NODE_ENV === 'production';
 
 export async function buildServer(opts: {
   dbPath: string;
-  simulation?: boolean;
   cacheDir?: string;
   logger?: boolean;
-  /** Placed-task queue file; ':memory:' keeps it in memory (tests). */
-  tasksFile?: string;
-  grok?: GrokConfig;
-  runAgent?: typeof runAgent;
-  /** Chat history file; ':memory:' for tests. */
-  chatFile?: string;
   /** Results folder; ':memory:' for tests. */
   resultsDir?: string;
-  fetchImpl?: typeof fetch;
-  /** Grok Bot Live Control (tests inject config and a fake CLI). Off unless enabled. */
-  liveControl?: { config?: LiveControlConfig; client?: CliClient };
+  /** Workspace for artifacts and temp files (data/workspace). */
+  workspaceDir?: string;
+  /** Fixed session secret (tests). */
+  sessionSecret?: string;
+  /** Server config override (tests inject resultsKeep). */
+  office?: OfficeConfig;
+  /** OpenMausBot Live Control (tests inject config and a fake CLI). Off unless enabled. */
+  liveControl?: { config?: MausbotConfig; client?: CliClient };
 }) {
   const store = openStore(opts.dbPath);
   const providers = new ProviderManager(store);
-  const grok = opts.grok ?? loadGrokConfig();
-  // After shutdown, late events (a task or chat finishing) are dropped instead of hitting the closed database.
+  const office = opts.office ?? loadOfficeConfig();
+  // After shutdown, late events are dropped instead of hitting the closed database.
   let closed = false;
-  const publish = (e: Parameters<typeof providers.publish>[0]) => {
-    if (!closed) providers.publish(e);
-  };
   const resultsDir = opts.resultsDir ?? process.env.OFFICE_RESULTS_DIR ?? resolve('data/results');
-  const results = new ResultStore(resultsDir, grok.resultsKeep);
-  const queue: TaskQueue = new TaskQueue(
-    grok,
-    publish,
-    opts.tasksFile ?? process.env.OFFICE_TASKS_FILE ?? resolve('data/tasks.json'),
-    {
-      hold: (id, on) => providers.hold(id, on),
-      runAgent: opts.runAgent,
-      onFinish: (t, output, files) => results.save(t, grok, output, files),
-      // Real image generation only when explicitly enabled, live, and within budget.
-      prepareOutput: async (t, output) => {
-        if (output.type !== 'image' || !grok.imageApi || grok.mockMode)
-          return { output, files: [] };
-        if (queue.budget().remainingUsd < grok.imagePriceUsd)
-          return {
-            output: {
-              ...output,
-              text: `${output.text}\n\n(No image generated: not enough daily budget left.)`,
-            },
-            files: [],
-          };
-        const img = await generateImage(grok, output.text, opts.fetchImpl);
-        queue.charge(grok.imagePriceUsd);
-        return { output, files: [img], costUsd: grok.imagePriceUsd };
-      },
-    },
-  );
+  const results = new ResultStore(resultsDir, office.resultsKeep);
+  // An in-memory (test) server never touches the real workspace: it gets a fresh temp folder.
+  const tempWorkspace =
+    !opts.workspaceDir && (resultsDir === ':memory:' || opts.dbPath === ':memory:');
+  const workspaceDir =
+    opts.workspaceDir ??
+    (resultsDir === ':memory:' || opts.dbPath === ':memory:'
+      ? mkdtempSync(join(tmpdir(), 'pixel-office-ws-'))
+      : (process.env.OFFICE_WORKSPACE_DIR ?? resolve('data/workspace')));
+  const artifacts = new ArtifactStore(workspaceDir);
   const app = Fastify({ logger: opts.logger ?? false, bodyLimit: 4 * 1024 * 1024 });
-  const chat = new ChatService(
-    grok,
-    queue,
-    publish,
-    opts.chatFile ?? process.env.OFFICE_CHAT_FILE ?? resolve('data/chats.json'),
-    opts.fetchImpl,
-  );
+  // Remote access is opt-in: by default only loopback Host headers pass the guard. When a public hostname
+  // is configured, it is assumed to sit behind an HTTPS proxy, so the session cookie gets Secure.
+  const publicHosts = parsePublicHosts(process.env.OFFICE_PUBLIC_HOST);
+  const cookieSecureEnv = process.env.OFFICE_COOKIE_SECURE?.trim().toLowerCase();
+  const secureCookie =
+    cookieSecureEnv === 'true' || (cookieSecureEnv !== 'false' && publicHosts.length > 0);
+  const session = registerSession(app, opts.sessionSecret, { secure: secureCookie });
 
   app.get('/api/health', async () => ({ ok: true, time: new Date().toISOString() }));
   app.get('/api/roster', async () => ({
     bots: roster,
-    source: 'project roster (grok-3d-office/shared/simulation.ts)',
+    source: 'OpenMausBot staff (shared/roster.ts)',
   }));
   app.get('/api/sources', async () => providers.status());
-
-  app.post('/api/sources/simulation', async (req) => {
-    const body = z.object({ enabled: z.boolean() }).parse(req.body);
-    providers.setSimulation(body.enabled);
-    return providers.status();
-  });
 
   app.post('/api/sources/local', async (req, reply) => {
     const body = z
@@ -119,50 +99,19 @@ export async function buildServer(opts: {
     }
   });
 
-  app.post('/api/simulate/meeting', async (req, reply) => {
-    const body = z
-      .object({
-        participants: z.array(z.string()).optional(),
-        title: z.string().max(80).optional(),
-      })
-      .parse(req.body ?? {});
-    const r = providers.simulatedMeeting(body.participants, body.title);
-    return r.ok ? r : reply.code(409).send({ error: r.reason });
-  });
-
   app.get('/api/events', async (req) => {
     const q = z
-      .object({
-        from: z.coerce.number().optional(),
-        to: z.coerce.number().optional(),
-        limit: z.coerce.number().max(50000).optional(),
-      })
+      .object({ limit: z.coerce.number().int().min(1).max(5000).optional() })
       .parse(req.query);
-    if (q.from !== undefined)
-      return { events: store.range(q.from, q.to ?? Date.now(), q.limit ?? 20000) };
     return { events: store.recent(q.limit ?? 500) };
-  });
-
-  app.get('/api/sessions', async () => {
-    const rows = store.timestamps();
-    const fake = rows.map(
-      (r) =>
-        ({
-          id: r.id,
-          botId: '',
-          timestamp: r.ts,
-          type: 'message',
-          source: r.source,
-          payload: {},
-        }) as BotEvent,
-    );
-    return { sessions: splitSessions(fake).reverse() };
   });
 
   // DNS-rebinding guard for the event stream and Live Control: non-local Host headers get 403.
   app.addHook('onRequest', async (req, reply) => {
-    if (hostGuarded(req.url) && !isLocalHost(req.headers.host)) return reply.code(403).send({ error: 'Forbidden host.' });
+    if (hostGuarded(req.url) && !isAllowedHost(req.headers.host, publicHosts))
+      return reply.code(403).send({ error: 'Forbidden host.' });
   });
+  let viewers = 0;
   // Server-Sent Events: snapshot then live events.
   app.get('/api/stream', (req, reply) => {
     reply.raw.writeHead(200, {
@@ -181,276 +130,254 @@ export async function buildServer(opts: {
       ...(live ? { liveControl: true } : {}),
     });
     const off = providers.subscribe((e) => send('event', e));
+    // Synced staff: current snapshot first, then every confirmed change. Absent with Live Control off.
+    const rosterSnap = staff?.snapshot();
+    if (rosterSnap) send('roster', rosterSnap);
+    const onRoster = (snap: RosterSnapshot) => send('roster', snap);
+    rosterListeners.add(onRoster);
+    const onResults = () => send('results', { at: Date.now() });
+    resultsListeners.add(onResults);
+    const onWorkspace = () => send('workspace', { at: Date.now() });
+    workspaceListeners.add(onWorkspace);
+    const onNotice = (text: string) => send('notice', { text });
+    noticeListeners.add(onNotice);
+    // A conversation's messages changed: an open chat re-reads it now instead of at its next poll.
+    const onThread = (id: string) => send('thread', { id });
+    threadListeners.add(onThread);
+    // Open office pages: while one is, deletions without live events are picked up within a few seconds.
+    viewers++;
+    live?.setViewers(viewers);
     const beat = setInterval(() => reply.raw.write(`: ping\n\n`), 15000);
     const sourcesBeat = setInterval(() => send('sources', providers.status()), 5000);
     req.raw.on('close', () => {
       off();
+      rosterListeners.delete(onRoster);
+      resultsListeners.delete(onResults);
+      workspaceListeners.delete(onWorkspace);
+      noticeListeners.delete(onNotice);
+      threadListeners.delete(onThread);
+      viewers = Math.max(0, viewers - 1);
+      live?.setViewers(viewers);
       clearInterval(beat);
       clearInterval(sourcesBeat);
     });
   });
 
-  // Placed tasks. Optional shared secret (OFFICE_TOKEN) for when the server is reachable from a network.
-  const tokenOk = (given: unknown) => {
-    if (!grok.officeToken) return true;
-    const a = Buffer.from(String(given ?? ''));
-    const b = Buffer.from(grok.officeToken);
-    return a.length === b.length && timingSafeEqual(a, b);
-  };
-  app.addHook('onRequest', async (req, reply) => {
-    const guarded = ['/api/tasks', '/api/chat', '/api/results'].some((p) => req.url.startsWith(p));
-    // <img> and download links cannot send headers, so results also accept ?token=.
-    const given =
-      req.headers['x-office-token'] ?? (req.query as { token?: string } | undefined)?.token;
-    if (guarded && !tokenOk(given))
-      return reply
-        .code(401)
-        .send({ error: 'This server requires an access token (x-office-token header).' });
-  });
-  // /api/stream with OFFICE_TOKEN set: EventSource cannot send headers, and a token in the URL would reach the Vite
-  // proxy's error log, so the page trades the token (header only) for a one-time ticket that expires after 30 s.
-  const streamTickets = new Map<string, number>();
-  app.post('/api/stream-ticket', async (req, reply) => {
-    if (!tokenOk(req.headers['x-office-token']))
-      return reply.code(401).send({ error: 'This server requires an access token (x-office-token header).' });
-    const now = Date.now();
-    for (const [t, exp] of streamTickets) if (exp < now || streamTickets.size > 1000) streamTickets.delete(t);
-    const ticket = randomBytes(24).toString('base64url');
-    streamTickets.set(ticket, now + 30_000);
-    return { ticket };
-  });
-  app.addHook('onRequest', async (req, reply) => {
-    if (!grok.officeToken || req.url.split('?')[0] !== '/api/stream') return;
-    const ticket = (req.query as { ticket?: string } | undefined)?.ticket;
-    const exp = ticket ? streamTickets.get(ticket) : undefined;
-    if (ticket) streamTickets.delete(ticket); // single use
-    if (!exp || exp < Date.now())
-      return reply.code(401).send({ error: 'This server requires an access token (stream ticket).' });
-  });
-  // Grok Bot Live Control: nothing below is constructed, registered or scheduled when the flag is off.
-  const liveCfg = opts.liveControl?.config ?? loadLiveControlConfig();
-  const live = liveCfg.enabled
-    ? new GrokBotGatewayAdapter(liveCfg, opts.liveControl?.client ?? createCliClient(liveCfg))
+  // OpenMausBot Live Control: nothing below is constructed, registered or scheduled when the flag is off.
+  const liveCfg = opts.liveControl?.config ?? loadMausbotConfig();
+  const client = liveCfg.enabled
+    ? (opts.liveControl?.client ?? createCliClient(liveCfg))
     : undefined;
-  // Live messages are broadcast over SSE only, never stored (decision D4).
+  const live = client ? new MausbotAdapter(liveCfg, client) : undefined;
+  // Live messages are broadcast over SSE only, never stored.
   const bridge = live
-    ? bridgeToOffice(live, (e) => !closed && providers.broadcast(e), parseAgentMap(liveCfg.agentMap))
+    ? bridgeToOffice(
+        live,
+        (e) => !closed && providers.broadcast(e),
+        parseAgentMap(liveCfg.agentMap),
+      )
     : undefined;
-  if (live) registerLiveControlRoutes(app, live, tokenOk, bridge!.mapping);
-  // Grok Desktop results (saved to the result store) and manual task tracking (data/grok-desktop/tasks.json).
   if (live) {
-    const tasksFile = resultsDir === ':memory:' ? ':memory:' : join(dirname(resultsDir), 'grok-desktop', 'tasks.json');
-    registerDesktopRoutes(app, live, results, new DesktopTaskStore(tasksFile), bridge!.mapping);
-  }
-  const agentIds = ['auto', ...roster.map((b) => b.id)] as [string, ...string[]];
-  const newTask = z.object({
-    title: z
-      .string()
-      .trim()
-      .min(1, 'Give the task a title.')
-      .max(120, 'Keep the title under 120 characters.'),
-    details: z.string().max(4000, 'Keep details under 4000 characters.').optional(),
-    agent: z.enum(agentIds, { message: 'Choose Auto or one of the six agents.' }),
-    priority: z.enum(['low', 'normal', 'high']).default('normal'),
-    max_cost_usd: z.number().positive().max(100).optional(),
-  });
-  const idParam = (req: { params: unknown }) => Number((req.params as { id: string }).id);
-  const result = <T extends object>(
-    reply: { code: (n: number) => { send: (b: unknown) => unknown } },
-    r: T | { error: string },
-  ) => ('error' in r ? reply.code(409).send(r) : r);
-  app.get('/api/tasks', async () => ({
-    tasks: queue.list(),
-    budget: queue.budget(),
-    config: queue.info(),
-  }));
-  app.post('/api/tasks', async (req, reply) => {
-    const body = newTask.safeParse(req.body ?? {});
-    if (!body.success) {
-      const issue = body.error.issues[0];
-      return reply.code(400).send({ error: issue.message, field: issue.path.join('.') });
-    }
-    return result(reply, queue.create(body.data));
-  });
-  app.post('/api/tasks/:id/cancel', async (req, reply) =>
-    result(reply, queue.cancel(idParam(req))),
-  );
-  app.post('/api/tasks/:id/retry', async (req, reply) => result(reply, queue.retry(idParam(req))));
-
-  // Results board: saved outputs of finished tasks.
-  app.get('/api/results', async () => results.list());
-  app.get('/api/results/export.md', async (_req, reply) =>
-    reply
-      .header('Content-Type', 'text/markdown; charset=utf-8')
-      .header('Content-Disposition', 'attachment; filename="pixel-office-results.md"')
-      .send(results.exportMarkdown()),
-  );
-  app.get('/api/results/export.zip', async (_req, reply) =>
-    reply
-      .header('Content-Type', 'application/zip')
-      .header('Content-Disposition', 'attachment; filename="pixel-office-results.zip"')
-      .send(results.exportZip()),
-  );
-  app.put('/api/results/settings', async (req, reply) => {
-    const body = z
-      .object({ keep: z.number().int().min(10, 'Keep at least 10 results.').max(100000) })
-      .safeParse(req.body ?? {});
-    if (!body.success) return reply.code(400).send({ error: body.error.issues[0].message });
-    return { keep: results.setKeep(body.data.keep) };
-  });
-  app.get('/api/results/:id', async (req, reply) => {
-    const rec = results.get(idParam(req));
-    return rec ?? reply.code(404).send({ error: 'Result not found.' });
-  });
-  app.patch('/api/results/:id', async (req, reply) => {
-    const body = z
-      .object({ pinned: z.boolean().optional(), read: z.boolean().optional() })
-      .safeParse(req.body ?? {});
-    if (!body.success) return reply.code(400).send({ error: 'Invalid change.' });
-    return (
-      results.patch(idParam(req), body.data) ?? reply.code(404).send({ error: 'Result not found.' })
-    );
-  });
-  app.delete('/api/results/:id', async (req, reply) =>
-    results.delete(idParam(req))
-      ? { ok: true }
-      : reply.code(404).send({ error: 'Result not found.' }),
-  );
-  app.post('/api/results/:id/rerun', async (req, reply) => {
-    const rec = results.get(idParam(req));
-    if (!rec) return reply.code(404).send({ error: 'Result not found.' });
-    if (rec.source) return reply.code(400).send({ error: 'Grok Desktop results cannot be re-run as xAI tasks.' });
-    return result(
-      reply,
-      queue.create({
-        title: rec.title,
-        details: rec.details,
-        agent: rec.agent,
-        priority: 'normal',
+    live.setAttachmentResolver((path) => artifacts.idForPath(path));
+    // OpenMausBot's local HTTP API, for room changes the CLI cannot make. Same local trust as the CLI.
+    live.setHttp(
+      createHttpApi({
+        port: liveCfg.port,
+        enabled: liveCfg.httpEnabled !== false,
+        timeoutMs: liveCfg.timeoutMs,
       }),
     );
-  });
-  // Files are served from this local server only, never as active content.
-  const safeHeaders = (reply: { header: (k: string, v: string) => unknown }) => {
-    reply.header('X-Content-Type-Options', 'nosniff');
-    reply.header(
-      'Content-Security-Policy',
-      "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox",
+    registerMausbotRoutes(app, live, bridge!.mapping, (botId, text, ids) =>
+      prepareMessage(live, artifacts, botId, text, ids),
     );
-    reply.header('Cache-Control', 'no-store');
-  };
-  app.get('/api/results/:id/files/:name', async (req, reply) => {
-    const { name } = req.params as { name: string };
-    const data = results.file(idParam(req), name);
-    if (!data) return reply.code(404).send({ error: 'File not found.' });
-    safeHeaders(reply);
-    const download = (req.query as { download?: string }).download === '1' || !isImage(name);
-    if (download) reply.header('Content-Disposition', `attachment; filename="${name}"`);
-    return reply.type(mimeOf(name)).send(data);
+  }
+  // Rooms (group chats) changed in OpenMausBot: tell open pages to re-read departments and group chats.
+  // Bots travel in the `roster` snapshot; rooms are not part of it.
+  const workspaceListeners = new Set<() => void>();
+  const noticeListeners = new Set<(text: string) => void>();
+  // Coalesced per conversation (a burst of patches is one signal per 120 ms).
+  const threadListeners = new Set<(id: string) => void>();
+  const threadDue = new Map<string, NodeJS.Timeout>();
+  live?.onThreadChange((id) => {
+    if (closed || threadDue.has(id)) return;
+    threadDue.set(
+      id,
+      setTimeout(() => {
+        threadDue.delete(id);
+        if (!closed) for (const l of threadListeners) l(id);
+      }, 120),
+    );
   });
-  const extOf: Record<string, string> = {
-    python: 'py',
-    javascript: 'js',
-    js: 'js',
-    typescript: 'ts',
-    ts: 'ts',
-    html: 'html',
-    css: 'css',
-    sql: 'sql',
-    json: 'json',
-    bash: 'sh',
-    shell: 'sh',
-  };
-  app.get('/api/results/:id/download', async (req, reply) => {
-    const rec = results.get(idParam(req));
-    if (!rec) return reply.code(404).send({ error: 'Result not found.' });
-    const ext =
-      rec.output_type === 'code'
-        ? (extOf[rec.language?.toLowerCase() ?? ''] ?? 'txt')
-        : rec.output_type === 'text'
-          ? 'txt'
-          : 'md';
-    safeHeaders(reply);
-    return reply
-      .header('Content-Disposition', `attachment; filename="result-${rec.task_id}.${ext}"`)
-      .type('text/plain; charset=utf-8')
-      .send(rec.output);
+  let roomsSig = '';
+  live?.onDiscovery(() => {
+    const sig = JSON.stringify(
+      live.groupList().map((g) => [g.id, g.name, [...g.memberIds].sort(), g.department ?? '']),
+    );
+    if (sig === roomsSig) return;
+    roomsSig = sig;
+    if (!closed) for (const l of workspaceListeners) l();
   });
-
-  // Direct chat with one Bot. POST streams the reply as server-sent events.
-  const botParam = (req: { params: unknown }) =>
-    botById((req.params as { botId: string }).botId)?.id;
-  app.get('/api/chat/:botId', async (req, reply) => {
-    const id = botParam(req);
-    if (!id) return reply.code(404).send({ error: 'Unknown Bot.' });
-    return {
-      messages: chat.history(id),
-      busy: chat.isBusy(id),
-      mock: grok.mockMode,
-      budget: queue.budget(),
-    };
+  // Finished turns and their files, synced into Results through the official `export` (MAUSBOT_ARTIFACT_SYNC).
+  const resultsListeners = new Set<() => void>();
+  const resultSync = live
+    ? createResultSync({
+        live,
+        artifacts,
+        results,
+        mapping: bridge!.mapping,
+        enabled: liveCfg.artifactSync,
+        onChange: () => {
+          if (!closed) for (const l of resultsListeners) l();
+        },
+      })
+    : undefined;
+  // Office staff synced from OpenMausBot: persisted snapshot, pushed to pages over SSE on change.
+  const rosterListeners = new Set<(s: RosterSnapshot) => void>();
+  const staff = live
+    ? createRosterSync(live, store, bridge!.mapping, (snap) => {
+        if (!closed) for (const l of rosterListeners) l(snap);
+      })
+    : undefined;
+  if (staff)
+    app.get('/api/live-control/roster', async () => ({ roster: staff.snapshot() ?? null }));
+  const color = z.string().regex(/^#[0-9a-f]{6}$/i);
+  const appearance = z.object({
+    hairStyle: z.enum(['short', 'bob', 'spiky', 'long', 'bun', 'bald']),
+    top: z.enum(['shirt', 'hoodie', 'suit', 'dress']),
+    glasses: z.enum(['none', 'round', 'square', 'shades']),
+    hat: z.enum(['none', 'cap', 'beanie', 'crown', 'headphones']),
+    accessory: z.enum(['none', 'tie', 'scarf', 'badge', 'backpack']),
+    expression: z.enum(['happy', 'neutral', 'focused', 'sleepy', 'wink']),
+    idle: z.enum(['sway', 'stretch', 'look', 'bounce']),
+    hairColor: color,
+    skin: color,
+    topColor: color,
+    bottomColor: color,
+    shoes: color,
   });
-  app.delete('/api/chat/:botId', async (req, reply) => {
-    const id = botParam(req);
-    if (!id) return reply.code(404).send({ error: 'Unknown Bot.' });
-    if (chat.isBusy(id))
-      return reply.code(409).send({ error: 'Wait for the current reply to finish.' });
-    chat.clear(id);
+  const profilePatch = z
+    .object({
+      appearance: appearance.optional(),
+      name: z.string().max(100).optional(),
+      team: z.string().max(100).optional(),
+      role: z.string().max(120).optional(),
+      specialty: z.string().max(160).optional(),
+      personalityText: z.string().max(1000).optional(),
+    })
+    .strict();
+  const directoryKey = 'source:office-employee-profiles';
+  app.get('/api/employee-profiles', () => store.getState<EmployeeDirectory>(directoryKey) ?? {});
+  app.patch('/api/employee-profiles/:id', (req, reply) => {
+    const { id } = req.params as { id: string };
+    const patch = profilePatch.safeParse(req.body);
+    if (!patch.success || !/^[a-zA-Z0-9_-]{1,128}$/.test(id) || Object.hasOwn(Object.prototype, id))
+      return reply.code(400).send({ error: 'Invalid employee profile.' });
+    const directory = store.getState<EmployeeDirectory>(directoryKey) ?? {};
+    const { appearance: look, ...details } = patch.data;
+    if (look) {
+      const looks = store.getState<Record<string, Appearance>>('appearances') ?? {};
+      store.setState('appearances', { ...looks, [id]: look });
+    }
+    directory[id] = { ...directory[id], ...details };
+    store.setState(directoryKey, directory);
     return { ok: true };
   });
-  // "/task ..." or "Make it a task": first line is the title, the rest the details.
-  app.post('/api/chat/:botId/task', async (req, reply) => {
-    const id = botParam(req);
-    if (!id) return reply.code(404).send({ error: 'Unknown Bot.' });
-    const body = z
-      .object({ text: z.string().trim().min(1, 'Type the task first.').max(4120) })
-      .safeParse(req.body ?? {});
-    if (!body.success) return reply.code(400).send({ error: body.error.issues[0].message });
-    const [first, ...rest] = body.data.text.replace(/^\/task\b\s*/i, '').split('\n');
-    const title = first.trim().slice(0, 120);
-    if (!title) return reply.code(400).send({ error: 'Give the task a title after /task.' });
-    const t = queue.create({
-      title,
-      details: rest.join('\n').trim().slice(0, 4000),
-      agent: id,
-      priority: 'normal',
+  if (live)
+    app.get('/api/live-control/bots/:id/created', async (req) => {
+      const { id } = req.params as { id: string };
+      const key = 'source:bot-created:' + id;
+      const cached = store.getState<string>(key);
+      if (cached) return { createdAt: cached };
+      const createdAt = await live.creationDate(id).catch(() => null);
+      if (createdAt) store.setState(key, createdAt);
+      return { createdAt };
     });
-    if ('error' in t) return reply.code(409).send(t);
-    return { task: t, messages: chat.noteTask(id, body.data.text, t) };
-  });
-  app.post('/api/chat/:botId', async (req, reply) => {
-    const id = botParam(req);
-    if (!id) return reply.code(404).send({ error: 'Unknown Bot.' });
-    const body = z
-      .object({
-        text: z
-          .string()
-          .trim()
-          .min(1, 'Type a message first.')
-          .max(2000, 'Keep messages under 2000 characters.'),
-      })
-      .safeParse(req.body ?? {});
-    if (!body.success) return reply.code(400).send({ error: body.error.issues[0].message });
-    if (chat.isBusy(id))
-      return reply.code(409).send({ error: 'This Bot is still answering. Wait a moment.' });
-    if (queue.budget().exhausted)
-      return reply
-        .code(409)
-        .send({ error: 'The daily budget is used up, so chat replies are paused until tomorrow.' });
-    reply.hijack();
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
+  registerArtifactRoutes(app, artifacts, results, resultSync);
+  // Quick Create: templates are office data (always available); the rest changes OpenMausBot.
+  registerTemplateRoutes(app, store);
+  if (live) {
+    const qc = createQuickCreate({
+      live,
+      kv: store,
+      tempDir: (p) => artifacts.tempDir(p),
+      autoRename: liveCfg.uniqueNames !== false && liveCfg.sendEnabled,
+      onRenamed: (list) => {
+        if (closed) return;
+        const text = list.map((r) => `“${r.from}” → “${r.to}”`).join(', ');
+        const notice = `Bots shared a name, which OpenMausBot cannot tell apart in team changes, so one was renamed: ${text}. Rename it again in its profile if you like.`;
+        for (const l of noticeListeners) l(notice);
+      },
     });
-    const ctl = new AbortController();
-    reply.raw.on('close', () => ctl.abort(new Error('client closed')));
-    await chat.send(id, body.data.text, ctl.signal, (event, data) => {
-      if (!reply.raw.writableEnded)
-        reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    registerQuickCreateRoutes(app, live, qc, (target, text, ids) =>
+      prepareMessage(live, artifacts, target, text, ids),
+    );
+    // Duplicate names (made in OpenMausBot, or by an older office) are fixed as soon as they are seen.
+    // A failure is not retried until the bot list changes or 10 minutes pass.
+    let failedSig = '';
+    let failedAt = 0;
+    let fixing = false;
+    live.onDiscovery((bots) => {
+      if (!liveCfg.uniqueNames || !liveCfg.sendEnabled || fixing) return;
+      const names = bots.map((b) => b.name.trim().toLowerCase());
+      if (new Set(names).size === names.length) return;
+      const sig = JSON.stringify(bots.map((b) => [b.id, b.name]));
+      if (sig === failedSig && Date.now() - failedAt < 600_000) return;
+      // The first discovery runs while Live Control is still starting (writes refused then): wait for it.
+      if (live.status().state !== 'ok') {
+        setTimeout(() => live.requestDiscovery(), 3000).unref?.();
+        return;
+      }
+      fixing = true;
+      void qc
+        .ensureUnique()
+        .then((err) => {
+          if (err && /still starting|Live Control is off/.test(err)) return;
+          if (err) {
+            failedSig = sig;
+            failedAt = Date.now();
+            app.log.warn({ err }, 'duplicate bot names not fixed');
+            if (!closed) for (const l of noticeListeners) l(err);
+          }
+        })
+        .finally(() => (fixing = false));
     });
-    reply.raw.end();
+  }
+
+  /** Read-only facts for Settings. No paths outside the project, no secrets. */
+  app.get('/api/settings/info', async () => {
+    const backups = join(
+      dirname(resultsDir === ':memory:' ? resolve('data/x') : resultsDir),
+      'backups',
+    );
+    let legacyBackups: string[];
+    try {
+      legacyBackups = existsSync(backups)
+        ? readdirSync(backups)
+            .filter((n) => /^legacy-/.test(n))
+            .sort()
+        : [];
+    } catch {
+      legacyBackups = [];
+    }
+    return {
+      liveControl: {
+        enabled: !!live,
+        sendEnabled: liveCfg.sendEnabled,
+        artifactSync: !!resultSync && liveCfg.artifactSync,
+        headless: !!liveCfg.headless,
+        port: liveCfg.port,
+        cliConfigured: !!liveCfg.cliPath,
+        startPaused: liveCfg.startPaused,
+        pollActiveMs: liveCfg.pollActiveMs,
+        discoveryMs: liveCfg.discoveryMs,
+      },
+      storage: {
+        results: results.list().results.length,
+        keep: results.list().keep,
+        artifacts: artifacts.usage(),
+        legacyBackups,
+      },
+    };
   });
 
   const keySchema = z.string().regex(/^[a-z0-9:_-]{1,64}$/);
@@ -480,42 +407,66 @@ export async function buildServer(opts: {
   const prune = setInterval(() => store.prune(), 10 * 60 * 1000);
   app.addHook('onClose', async () => {
     closed = true;
+    for (const t of threadDue.values()) clearTimeout(t);
+    resultSync?.stop();
     clearInterval(prune);
-    queue.stop();
     live?.stop();
+    client?.close?.();
+    staff?.stop();
     providers.stop();
     store.close();
+    if (tempWorkspace) rmSync(workspaceDir, { recursive: true, force: true });
   });
-  await providers.restore({ simulation: opts.simulation ?? true, cacheDir: opts.cacheDir });
+  await providers.restore({ cacheDir: opts.cacheDir });
   // Not awaited: a slow or missing CLI must never delay or break server start.
   if (live) void live.start({ paused: liveCfg.startPaused });
-  return { app, store, providers, queue, live };
+  return { app, store, providers, live, staff, results, artifacts, resultSync, session };
 }
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop()!)) {
   const { app } = await buildServer({
     dbPath,
-    simulation: process.env.OFFICE_SIMULATION !== '0',
     cacheDir: process.env.OFFICE_CACHE_DIR,
     logger: !!process.env.OFFICE_LOG,
   });
-  await app.listen({ host: '127.0.0.1', port });
-  const cfg = loadGrokConfig();
-  // Leave a trace if the server ever dies (key removed from the text).
+  try {
+    await app.listen({ host: '127.0.0.1', port });
+  } catch (err) {
+    // `npm run dev` / `npm start` free the port first (scripts/free-port.mjs); this covers other launches.
+    if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+      console.error(
+        `Port ${port} is already in use: Pixel Office (or another program) is already running there.\n` +
+          `Open http://127.0.0.1:${port}, stop the other one, or use another port: OFFICE_PORT=4329 npm run dev`,
+      );
+      process.exit(1);
+    }
+    throw err;
+  }
+  const shutdown = () => {
+    app.server.closeAllConnections();
+    void app.close();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+  // Leave a trace if the server ever dies (secrets removed from the text).
   for (const ev of ['uncaughtException', 'unhandledRejection'] as const)
     process.on(ev, (err: unknown) => {
       console.error(
         `Server error (${ev}):`,
-        redact(cfg, err instanceof Error ? (err.stack ?? err.message) : String(err)),
+        redact(err instanceof Error ? (err.stack ?? err.message) : String(err)),
       );
       if (ev === 'uncaughtException') process.exit(1);
     });
   console.log(
     `Pixel Office API on http://127.0.0.1:${port}${production ? ' (serving dist/)' : ''}`,
   );
-  console.log(
-    cfg.mockMode
-      ? 'Placed tasks: MOCK_MODE (no API calls, no cost).'
-      : `Placed tasks: live xAI API, model ${cfg.model}, daily budget $${cfg.dailyBudgetUsd}.`,
-  );
+  const publicHosts = parsePublicHosts(process.env.OFFICE_PUBLIC_HOST);
+  if (publicHosts.length) {
+    console.log(
+      `Public host allowlist: ${publicHosts.join(', ')}. The office has no login of its own: ` +
+        'put Cloudflare Access, Tailscale, or another authenticating proxy in front of it.',
+    );
+    if (process.env.OFFICE_COOKIE_SECURE?.trim().toLowerCase() === 'false')
+      console.warn('OFFICE_COOKIE_SECURE=false: the session cookie can be sent over plain HTTP.');
+  }
 }

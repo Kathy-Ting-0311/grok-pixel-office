@@ -1,14 +1,14 @@
-import { SimulationProvider } from '../../shared/simProvider';
-import { roster } from '../../shared/roster';
-import { splitSessions, type ReplaySession } from '../../shared/replay';
 import type { Appearance, BotEvent, OfficeLayout } from '../../shared/types';
+import { threadSignal, workspaceSignal } from './live/signals';
+import type { ArtifactMeta } from '../../shared/artifacts';
+import type { ResultEntry, ResultRecord } from '../../shared/results';
 import type { Progression } from '../../shared/progression';
-import { loadLocal, saveLocal, useStore, type Settings, type SourcesStatus } from './store';
-import { setLiveControlEnabled } from './live/liveFlag';
+import { saveLocal, useStore, type Settings, type SourcesStatus } from './store';
+import { setLiveControlEnabled, useLiveFlag } from './live/liveFlag';
+import { loadEmployees } from './systems/employeeProfiles';
+import { applyRoster } from './systems/staff';
 
 let source: EventSource | undefined;
-let fallbackSim: SimulationProvider | undefined;
-let fallbackTimer: number | undefined;
 let retryTimer: number | undefined;
 let backendUp = false;
 
@@ -34,29 +34,11 @@ async function healthy() {
   }
 }
 
-/** Fallback: run the simulation provider in the browser when no backend is reachable. */
+/** The local server is not reachable: say so (no invented activity) and keep checking. */
 function startFallback() {
-  if (fallbackSim) return;
-  useStore.getState().setConnection('fallback');
-  fallbackSim = new SimulationProvider(roster, {
-    seed: Date.now() & 0xffff,
-    prefix: `local${Date.now().toString(36)}`,
-  });
-  const log = loadLocal<BotEvent[]>('fallback-log') ?? [];
-  useStore.getState().ingest(log.slice(-800), { snapshot: true });
-  fallbackTimer = window.setInterval(() => {
-    const evs = fallbackSim!.tick(Date.now());
-    if (!evs.length) return;
-    useStore.getState().ingest(evs);
-    const next = [...(loadLocal<BotEvent[]>('fallback-log') ?? []), ...evs].slice(-3000);
-    saveLocal('fallback-log', next);
-  }, 1000);
+  useStore.getState().setConnection(useLiveFlag.getState().enabled ? 'connecting' : 'fallback');
+  useLiveFlag.setState({ activity: undefined });
   scheduleRetry();
-}
-function stopFallback() {
-  if (fallbackTimer) clearInterval(fallbackTimer);
-  fallbackTimer = undefined;
-  fallbackSim = undefined;
 }
 function scheduleRetry() {
   if (retryTimer) return;
@@ -64,59 +46,55 @@ function scheduleRetry() {
     retryTimer = undefined;
     if (await healthy()) void connectStream();
     else scheduleRetry();
-  }, 10000);
-}
-
-/**
- * The stream URL with a one-time ticket. The access token goes only in a request header, never in a URL (URLs
- * reach the dev proxy's log). 'token-needed' when the server refuses the token; servers without tickets still work.
- */
-async function streamUrl(): Promise<string> {
-  try {
-    const r = await fetch('/api/stream-ticket', {
-      method: 'POST',
-      headers: { 'x-office-token': loadLocal<string>('office-token') ?? '' },
-    });
-    if (r.status === 401) return 'token-needed';
-    const ticket = r.ok ? ((await r.json()) as { ticket?: string }).ticket : undefined;
-    return ticket ? `/api/stream?ticket=${encodeURIComponent(ticket)}` : '/api/stream';
-  } catch {
-    return '/api/stream';
-  }
-}
-
-/** The server needs its access token: say so and wait. Never start the browser simulation for this. */
-function tokenNeeded() {
-  stopFallback();
-  useStore.getState().setConnection('token-needed');
-}
-
-/** Save the access token (same key as placed tasks) and connect again. */
-export function unlockStream(token: string) {
-  saveLocal('office-token', token);
-  void connectStream();
+  }, 5000);
 }
 
 let streamFailures = 0;
 async function recoverStream() {
-  // A ticket works once, so reconnect with a fresh one; fall back only when the server is really down.
+  // Reconnect while the server answers; report it offline only when it is really down.
   if (++streamFailures <= 3 && (await healthy())) return void connectStream();
   backendUp = false;
   startFallback();
 }
 
+/** Starts the browser session that guarded routes (files, results) require. */
+export async function ensureSession() {
+  try {
+    await fetch('/api/session', { credentials: 'same-origin' });
+  } catch {
+    /* the next guarded call reports the error */
+  }
+}
+
+/** Results changed on the server (a turn finished and was synced). */
+export const resultsSignal = { listeners: new Set<() => void>() };
+
+/**
+ * When the page comes back into view, ask the office to re-read OpenMausBot now (bots or rooms deleted
+ * meanwhile show at once). The server coalesces these; at most one request every few seconds from here.
+ */
+let lastRefresh = 0;
+function refreshOnFocus() {
+  if (document.visibilityState !== 'visible' || !source || !useLiveFlag.getState().enabled || Date.now() - lastRefresh < 3000) return;
+  lastRefresh = Date.now();
+  void fetch('/api/live-control/refresh', { method: 'POST' }).catch(() => undefined);
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('focus', refreshOnFocus);
+  document.addEventListener('visibilitychange', refreshOnFocus);
+}
+
 async function connectStream() {
   source?.close();
-  const url = await streamUrl();
-  if (url === 'token-needed') return tokenNeeded();
-  const es = new EventSource(url);
+  await ensureSession();
+  const es = new EventSource('/api/stream');
   source = es;
   let opened = false;
   es.addEventListener('snapshot', (m) => {
     opened = true;
     streamFailures = 0;
     backendUp = true;
-    stopFallback();
+    void loadEmployees();
     const data = JSON.parse((m as MessageEvent).data) as {
       events: BotEvent[];
       sources: SourcesStatus;
@@ -130,18 +108,29 @@ async function connectStream() {
   es.addEventListener('event', (m) =>
     useStore.getState().ingest([JSON.parse((m as MessageEvent).data)]),
   );
+  es.addEventListener('roster', (m) => applyRoster(JSON.parse((m as MessageEvent).data)));
+  es.addEventListener('results', () => resultsSignal.listeners.forEach((l) => l()));
+  es.addEventListener('workspace', () => workspaceSignal.listeners.forEach((l) => l()));
+  es.addEventListener('thread', (m) => {
+    const id = (JSON.parse((m as MessageEvent).data) as { id?: unknown }).id;
+    if (typeof id === 'string') threadSignal.listeners.forEach((l) => l(id));
+  });
+  es.addEventListener('notice', (m) => {
+    const text = (JSON.parse((m as MessageEvent).data) as { text?: unknown }).text;
+    if (typeof text === 'string') useStore.getState().toast(text.slice(0, 400), 'warn');
+  });
   es.addEventListener('sources', (m) =>
     useStore.getState().setSources(JSON.parse((m as MessageEvent).data)),
   );
   es.onerror = () => {
-    // Never let EventSource reconnect on its own with a used ticket; decide here instead.
+    // Decide here whether to reconnect, instead of EventSource's own retry.
     es.close();
     if (source !== es) return;
     window.setTimeout(() => void recoverStream(), opened ? 3000 : 0);
   };
 }
 
-const persisted = ['layout', 'appearances', 'progression', 'settings'] as const;
+const persisted = ['layout', 'appearances', 'progression', 'settings', 'staff'] as const;
 
 async function loadBackendState() {
   const st = useStore.getState();
@@ -155,6 +144,7 @@ async function loadBackendState() {
           appearances: { ...st.appearances, ...(value as Record<string, Appearance>) },
         });
       if (key === 'progression') useStore.setState({ progression: value as Progression });
+      if (key === 'staff') useStore.setState({ staff: value as { ackSeq?: number } });
       if (key === 'settings') {
         const v = value as Settings;
         useStore.setState({
@@ -175,7 +165,7 @@ function persistChanges() {
   const timers: Record<string, number> = {};
   useStore.subscribe((s, prev) => {
     for (const key of persisted) {
-      if (s[key] === prev[key]) continue;
+      if (key === 'appearances' || s[key] === prev[key]) continue;
       clearTimeout(timers[key]);
       timers[key] = window.setTimeout(() => {
         const value = useStore.getState()[key];
@@ -193,6 +183,7 @@ export async function startConnection() {
   const up = await healthy();
   if (up) {
     backendUp = true;
+    await ensureSession();
     await loadBackendState();
     void connectStream();
   } else startFallback();
@@ -203,20 +194,8 @@ export const api = {
   get backend() {
     return backendUp;
   },
-  async setSimulation(enabled: boolean) {
-    if (!backendUp)
-      throw new Error(
-        'The local backend is not running (browser fallback simulation is always on).',
-      );
-    useStore.getState().setSources(
-      await json('/api/sources/simulation', {
-        method: 'POST',
-        body: JSON.stringify({ enabled }),
-      }),
-    );
-  },
   async setLocalCache(dir: string | null, authorize: boolean) {
-    if (!backendUp) throw new Error('Local cache access requires the local backend (npm run dev).');
+    if (!backendUp) throw new Error('The local event folder needs the local server (npm run dev).');
     useStore.getState().setSources(
       await json('/api/sources/local', {
         method: 'POST',
@@ -224,65 +203,8 @@ export const api = {
       }),
     );
   },
-  async simulateMeeting(participants?: string[], title?: string) {
-    if (backendUp)
-      return json('/api/simulate/meeting', {
-        method: 'POST',
-        body: JSON.stringify({ participants, title }),
-      });
-    const evs = fallbackSim?.startMeeting(Date.now(), participants, title) ?? [];
-    if (!evs.length) throw new Error('A meeting is already running, or not enough Bots are free.');
-    useStore.getState().ingest(evs);
-    return { ok: true };
-  },
-  async sessions(): Promise<ReplaySession[]> {
-    if (backendUp) return (await json<{ sessions: ReplaySession[] }>('/api/sessions')).sessions;
-    return splitSessions(loadLocal<BotEvent[]>('fallback-log') ?? []).reverse();
-  },
-  async range(from: number, to: number): Promise<BotEvent[]> {
-    if (backendUp)
-      return (await json<{ events: BotEvent[] }>(`/api/events?from=${from}&to=${to}&limit=50000`))
-        .events;
-    return (loadLocal<BotEvent[]>('fallback-log') ?? []).filter((e) => {
-      const t = Date.parse(e.timestamp);
-      return t >= from && t <= to;
-    });
-  },
 };
 
-// ---- Placed tasks (local server only; the xAI key never leaves the server) ----
-export type PlacedTask = {
-  id: number;
-  title: string;
-  details: string;
-  agent: string;
-  requestedAgent: string;
-  priority: 'low' | 'normal' | 'high';
-  maxCostUsd: number;
-  status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
-  attempt: number;
-  mock: boolean;
-  createdAt: string;
-  startedAt?: string;
-  finishedAt?: string;
-  summary?: string;
-  error?: string;
-  tokensIn: number;
-  tokensOut: number;
-  costUsd: number;
-  model?: string;
-};
-export type TaskBoard = {
-  tasks: PlacedTask[];
-  budget: { spentUsd: number; dailyBudgetUsd: number; remainingUsd: number; exhausted: boolean };
-  config: {
-    mock: boolean;
-    model: string;
-    maxTokensPerTask: number;
-    estimateMaxCostUsd: number;
-    tokenRequired: boolean;
-  };
-};
 export class TaskApiError extends Error {
   constructor(
     message: string,
@@ -292,176 +214,112 @@ export class TaskApiError extends Error {
     super(message);
   }
 }
-const officeToken = () => loadLocal<string>('office-token') ?? '';
-async function taskCall<T>(url: string, body?: unknown): Promise<T> {
-  const r = await fetch(url, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-office-token': officeToken() },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const data = (await r.json().catch(() => ({}))) as { error?: string; field?: string };
-  if (!r.ok)
-    throw new TaskApiError(data.error ?? `Request failed (HTTP ${r.status})`, r.status, data.field);
-  return data as T;
-}
-export const tasksApi = {
-  board: () => taskCall<TaskBoard>('/api/tasks'),
-  create: (t: { title: string; details?: string; agent: string; priority: string }) =>
-    taskCall<PlacedTask>('/api/tasks', t),
-  cancel: (id: number) => taskCall<PlacedTask>(`/api/tasks/${id}/cancel`, {}),
-  retry: (id: number) => taskCall<PlacedTask>(`/api/tasks/${id}/retry`, {}),
-  setToken: (token: string) => saveLocal('office-token', token),
-};
+// ---- Results (synced OpenMausBot turns) and artifacts (files) ----
+export type { ResultEntry, ResultRecord, ArtifactMeta };
+export type ResultDetail = ResultRecord & { artifacts: ArtifactMeta[] };
 
-// ---- Direct chat with one Bot (local server only) ----
-export type ChatMessage = {
-  id: string;
-  role: 'user' | 'assistant' | 'note';
-  text: string;
-  ts: string;
-  mock: boolean;
-  taskId?: number;
-  tokensIn?: number;
-  tokensOut?: number;
-  costUsd?: number;
-};
-export type ChatInfo = {
-  messages: ChatMessage[];
-  busy: boolean;
-  mock: boolean;
-  budget: TaskBoard['budget'];
-};
-type ChatEvent =
-  | { event: 'delta'; data: { text: string } }
-  | { event: 'thinking'; data: object }
-  | { event: 'task'; data: { task: PlacedTask; message: ChatMessage } }
-  | { event: 'done'; data: { message: ChatMessage } }
-  | { event: 'error'; data: { error: string } };
-export const chatApi = {
-  history: (botId: string) => taskCall<ChatInfo>(`/api/chat/${botId}`),
-  async clear(botId: string) {
-    const r = await fetch(`/api/chat/${botId}`, {
-      method: 'DELETE',
-      headers: { 'x-office-token': officeToken() },
-    });
-    if (!r.ok)
-      throw new TaskApiError(
-        ((await r.json().catch(() => ({}))) as { error?: string }).error ??
-          'Could not clear the chat.',
-        r.status,
-      );
-  },
-  /** Sends a message and calls onEvent for each streamed event. Resolves when the reply ends. */
-  async send(botId: string, text: string, onEvent: (e: ChatEvent) => void, signal: AbortSignal) {
-    const r = await fetch(`/api/chat/${botId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-office-token': officeToken() },
-      body: JSON.stringify({ text }),
-      signal,
-    });
-    if (!r.ok || !r.body) {
-      const data = (await r.json().catch(() => ({}))) as { error?: string };
-      throw new TaskApiError(data.error ?? `Request failed (HTTP ${r.status})`, r.status);
-    }
-    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-    let buf = '';
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += value;
-      let i;
-      while ((i = buf.indexOf('\n\n')) >= 0) {
-        const block = buf.slice(0, i);
-        buf = buf.slice(i + 2);
-        const event = /^event: (.+)$/m.exec(block)?.[1];
-        const data = /^data: (.+)$/m.exec(block)?.[1];
-        if (event && data) onEvent({ event, data: JSON.parse(data) } as ChatEvent);
-      }
-    }
-  },
-};
-
-// ---- Results board (saved outputs of finished tasks) ----
-export type OutputType = 'text' | 'markdown' | 'code' | 'image' | 'file';
-export type ResultStatus = 'done' | 'failed' | 'cancelled';
-export type ResultEntry = {
-  id: number;
-  title: string;
-  agent: string;
-  time: string;
-  status: ResultStatus;
-  type: OutputType;
-  cost: number;
-  pinned: boolean;
-  read: boolean;
-  /** 'grok-desktop' for results saved from Grok Bot Desktop; absent for xAI task results. */
-  src?: 'grok-desktop';
-};
-export type ResultRecord = {
-  task_id: number;
-  title: string;
-  details: string;
-  agent: string;
-  created_at: string;
-  finished_at: string;
-  status: ResultStatus;
-  output_type: OutputType;
-  output: string;
-  language?: string;
-  summary?: string;
-  error?: string;
-  files: { name: string; size: number; type: string }[];
-  tokens_in: number;
-  tokens_out: number;
-  cost_usd: number;
-  model: string;
-  mock: boolean;
-  /** Grok Desktop results: where the saved reply came from (no URLs: attachments are not reachable). */
-  source?: {
-    kind: 'grok-desktop';
-    agentId: string;
-    agentName: string;
-    messageKey: string;
-    timestamp: string;
-    attribution: string;
-    attachments: { name: string; type: string }[];
-  };
-};
-async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
+async function call<T>(method: string, url: string, body?: unknown, retried = false): Promise<T> {
   const r = await fetch(url, {
     method,
+    credentials: 'same-origin',
     headers: {
       ...(body !== undefined && { 'Content-Type': 'application/json' }),
-      'x-office-token': officeToken(),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  // The server restarted (new session secret): start a new session once and try again.
+  if (r.status === 401 && !retried) {
+    await ensureSession();
+    return call<T>(method, url, body, true);
+  }
   const data = (await r.json().catch(() => ({}))) as { error?: string };
   if (!r.ok) throw new TaskApiError(data.error ?? `Request failed (HTTP ${r.status})`, r.status);
   return data as T;
 }
-/** Links for <img>/downloads cannot send headers, so the optional token goes in the query. */
-const withToken = (url: string) => {
-  const t = officeToken();
-  return t ? `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(t)}` : url;
+
+export type SyncStatus = {
+  enabled: boolean;
+  running?: boolean;
+  exports?: number;
+  failures?: number;
+  lastRunAt?: string;
+  lastError?: string;
+  stored?: number;
+  skipped?: string[];
 };
+
 export const resultsApi = {
   list: () => call<{ keep: number; results: ResultEntry[] }>('GET', '/api/results'),
-  get: (id: number) => call<ResultRecord>('GET', `/api/results/${id}`),
+  get: (id: number) => call<ResultDetail>('GET', `/api/results/${id}`),
   patch: (id: number, p: { pinned?: boolean; read?: boolean }) =>
     call<ResultEntry>('PATCH', `/api/results/${id}`, p),
   remove: (id: number) => call<{ ok: true }>('DELETE', `/api/results/${id}`),
-  rerun: (id: number) => call<PlacedTask>('POST', `/api/results/${id}/rerun`),
   setKeep: (keep: number) => call<{ keep: number }>('PUT', '/api/results/settings', { keep }),
-  fileUrl: (id: number, name: string, download = false) =>
-    withToken(
-      `/api/results/${id}/files/${encodeURIComponent(name)}${download ? '?download=1' : ''}`,
-    ),
-  downloadUrl: (id: number) => withToken(`/api/results/${id}/download`),
-  exportUrl: (kind: 'md' | 'zip') => withToken(`/api/results/export.${kind}`),
-  /** "/task ..." or Make-it-a-task from the chat box. */
-  chatTask: (botId: string, text: string) =>
-    call<{ task: PlacedTask; messages: ChatMessage[] }>('POST', `/api/chat/${botId}/task`, {
-      text,
-    }),
+  sync: (botId: string) => call<{ sync: SyncStatus }>('POST', '/api/results/sync', { botId }),
+  syncStatus: () => call<{ sync: SyncStatus }>('GET', '/api/results/sync'),
+  downloadUrl: (id: number) => `/api/results/${id}/download`,
+  exportUrl: (kind: 'md' | 'zip') => `/api/results/export.${kind}`,
 };
+
+export type ArtifactPreview = {
+  kind: 'text' | 'table' | 'entries' | 'none';
+  text?: string;
+  truncated?: boolean;
+  entries?: { name: string; size: number }[];
+};
+
+export const artifactsApi = {
+  list: (q: { bot?: string; task?: string; origin?: 'bot' | 'upload' } = {}) => {
+    const p = new URLSearchParams(Object.entries(q).filter(([, v]) => v) as [string, string][]);
+    return call<{ artifacts: ArtifactMeta[]; usage: { count: number; bytes: number; uploads: number } }>(
+      'GET',
+      `/api/artifacts${p.size ? `?${p}` : ''}`,
+    );
+  },
+  preview: (id: string) => call<ArtifactPreview>('GET', `/api/artifacts/${id}/preview`),
+  patch: (id: string, pinned: boolean) => call('PATCH', `/api/artifacts/${id}`, { pinned }),
+  remove: (id: string) => call<{ ok: true }>('DELETE', `/api/artifacts/${id}`),
+  fileUrl: (id: string, download = false) => `/api/artifacts/${id}/file${download ? '?download=1' : ''}`,
+  /** Uploads one file into the office workspace (validated by type and content on the server). */
+  async upload(file: Blob, name: string, retried = false): Promise<ArtifactMeta> {
+    const r = await fetch('/api/artifacts', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(name) },
+      body: file,
+    });
+    if (r.status === 401 && !retried) {
+      await ensureSession();
+      return artifactsApi.upload(file, name, true);
+    }
+    const data = (await r.json().catch(() => ({}))) as { artifact?: ArtifactMeta; error?: string };
+    if (!r.ok || !data.artifact)
+      throw new TaskApiError(
+        data.error ?? (r.status === 413 ? `${name} is too large.` : `Upload failed (HTTP ${r.status})`),
+        r.status,
+      );
+    return data.artifact;
+  },
+};
+
+/** Read-only server facts for Settings. */
+export type SettingsInfo = {
+  liveControl: {
+    enabled: boolean;
+    sendEnabled: boolean;
+    artifactSync: boolean;
+    headless: boolean;
+    port: number;
+    cliConfigured: boolean;
+    startPaused: boolean;
+    pollActiveMs: number;
+    discoveryMs: number;
+  };
+  storage: {
+    results: number;
+    keep: number;
+    artifacts: { count: number; bytes: number; uploads: number };
+    legacyBackups: string[];
+  };
+};
+export const settingsInfo = () => json<SettingsInfo>('/api/settings/info');
