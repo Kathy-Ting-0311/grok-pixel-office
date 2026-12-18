@@ -1,5 +1,7 @@
 # Pixel Office — OpenMausBot 3D Pixel Office
 
+[Try the live demo](https://mausdemo.office-kat.uk/)
+
 An isometric, voxel/pixel-art office where your **OpenMausBot** bots live and work. The office
 shows each bot's real conversation, lets you chat with it (text, images and files), and keeps
 every finished task with its files in **Results**. Everything runs locally on 127.0.0.1.
